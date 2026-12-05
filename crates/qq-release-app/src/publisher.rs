@@ -234,7 +234,7 @@ where
             if let Err(error) = result {
                 let mut failed = ProgressEventFactory::event(ProgressEventKind::CandidateFailed);
                 failed.version = Some(version.clone());
-                failed.remote_state = progress_remote_state;
+                failed.remote_state = was_published.then_some(ProgressRemoteState::Published);
                 reporter.report(failed);
                 return Err(error.with_progress(
                     observed_versions.clone(),

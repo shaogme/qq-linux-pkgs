@@ -21,6 +21,7 @@ use tracing::{error, info, warn};
 #[derive(Debug)]
 struct CliFailureDetails {
     summary: String,
+    request_error: Option<String>,
     observed_versions: Vec<ReleaseVersion>,
     published_versions: Vec<ReleaseVersion>,
     failed_version: Option<ReleaseVersion>,
@@ -75,6 +76,7 @@ impl CliFailure {
             failure_kind: failure_kind_for_stage(stage),
             details: Box::new(CliFailureDetails {
                 summary: safe_summary(summary.into()),
+                request_error: None,
                 observed_versions: Vec::new(),
                 published_versions: Vec::new(),
                 failed_version: None,
@@ -94,6 +96,7 @@ impl CliFailure {
                 .unwrap_or_else(|| failure_kind_for_stage(error.stage())),
             details: Box::new(CliFailureDetails {
                 summary: "application operation failed".to_owned(),
+                request_error: safe_request_error_summary(error.summary()),
                 observed_versions: error.observed_versions().to_vec(),
                 published_versions: error.published_versions().to_vec(),
                 failed_version: error.failed_version().cloned(),
@@ -145,6 +148,7 @@ impl CliFailure {
             completed_versions = self.published_versions().len(),
             manifest_persisted = ?self.manifest_persisted(),
             state_persisted = ?self.state_persisted(),
+            request_error = ?self.details.request_error,
             secondary_stages = ?self.secondary_stages(),
             "QQ release check failed"
         );
@@ -662,6 +666,12 @@ fn safe_summary(summary: String) -> String {
     safe
 }
 
+fn safe_request_error_summary(summary: &str) -> Option<String> {
+    summary
+        .starts_with("GitHub request failed during ")
+        .then(|| safe_summary(summary.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -753,6 +763,26 @@ mod tests {
     }
 
     #[test]
+    fn request_error_diagnostics_are_specific_and_redacted() {
+        let diagnostic =
+            "GitHub request failed during uploading an asset: Timeout, HTTP status None";
+        assert_eq!(
+            super::safe_request_error_summary(diagnostic),
+            Some(diagnostic.to_owned())
+        );
+        assert_eq!(
+            super::safe_request_error_summary(
+                "GitHub request failed during upload: https://example.invalid?token=secret"
+            ),
+            Some("operation failed; details withheld".to_owned())
+        );
+        assert_eq!(
+            super::safe_request_error_summary("application operation failed"),
+            None
+        );
+    }
+
+    #[test]
     fn cli_failure_events_distinguish_publish_and_probe() {
         assert_eq!(CliFailureEvent::Publish.name(), "publish_failed");
         assert_eq!(CliFailureEvent::Probe.name(), "probe_failed");
@@ -804,6 +834,7 @@ mod tests {
             "stop_reason",
             "stage",
             "secondary_stages",
+            "request_error",
         ];
         const REDACTED_VALUES: &[&str] = &[
             "route-host-secret.invalid",

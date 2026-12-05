@@ -297,6 +297,7 @@ pcConfig client 保持 workspace 的 reqwest feature 集合不变，并关闭 re
 ## 重试、幂等和恢复
 
 - 下载仅对网络超时、HTTP 408/425/429/5xx 等临时错误进行有限次数退避重试；确定性 4xx、版本不匹配、格式错误或哈希不匹配不重试或不绕过。
+- GitHub 资产上传对连接/超时错误和 HTTP 408/425/429/5xx 最多尝试 3 次。每次重试前重新检查草稿 Release；[GitHub 文档说明 502 可能留下空的 `starter` 资产](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)，只删除这种明确未完成的资产再重试。其他同名资产必须读取远端字节并核对大小和 SHA-256，一致才复用，不一致则失败。HTTP 409/422 也先检查同名资产以恢复可能已成功但响应丢失的上传，不重放确定性失败。
 - 运行开始时同时检查仓库级 Manifest、`qq-v<版本>` 标签和 GitHub Release。
 - GitHub 按 Tag 查询接口只返回已发布 Release；查找草稿时使用带认证的 Release 列表并按页匹配 Tag。
 - 若 Release 已发布而仓库 Manifest 尚未记录该版本，读取 Release 内清单并校验资产名称、大小和摘要；完全一致时补写仓库 Manifest，不重新上传。任一差异则停止并标记需人工修复。

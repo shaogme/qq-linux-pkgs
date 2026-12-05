@@ -4,7 +4,7 @@ use std::{
     process::id,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -16,7 +16,7 @@ use qq_release_core::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
+    Mock, MockServer, Request, Respond, ResponseTemplate,
     matchers::{body_bytes, header, method, path, query_param},
 };
 
@@ -57,6 +57,7 @@ fn api_asset(name: &str, id: u64, bytes: &[u8]) -> Value {
     json!({
         "id": id,
         "name": name,
+        "state": "uploaded",
         "size": bytes.len(),
         "browser_download_url": format!(
             "https://github.com/owner/repo/releases/download/qq-v3.2.36/{name}"
@@ -191,6 +192,221 @@ async fn short_upload_reports_api_and_remote_verification_without_chunk_events()
     assert!(api_accepted < stream_verified && stream_verified < verified);
     assert!(!kinds.contains(&ProgressEventKind::AssetUploadProgress));
     assert!(!kinds.contains(&ProgressEventKind::AssetStreamProgress));
+}
+
+#[tokio::test]
+async fn upload_retries_temporary_api_failures_after_checking_for_a_completed_asset() {
+    let server = MockServer::start().await;
+    let bytes = b"retry package";
+    let name = "sample.deb";
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(api_release(Vec::new())))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(201).set_body_json(api_asset(name, 19, bytes)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/assets/19"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let source = temp_path();
+    fs::write(&source, bytes).expect("source file can be written");
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
+    store(&server)
+        .await
+        .upload_asset("qq-v3.2.36", name, &source, &reporter)
+        .await
+        .expect("temporary upload failure is retried");
+    fs::remove_file(source).expect("source file can be removed");
+
+    let events = capture.0.lock().expect("progress events lock");
+    let retries = events
+        .iter()
+        .filter(|event| event.kind == ProgressEventKind::RetryBackoffStarted)
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].operation, Some(ProgressOperation::AssetUpload));
+    assert_eq!(retries[0].attempt, Some(1));
+    assert_eq!(retries[0].request_attempt, Some(1));
+    assert_eq!(retries[0].next_attempt, Some(2));
+    assert_eq!(retries[0].max_attempts, Some(3));
+    assert_eq!(retries[0].retry_delay_ms, Some(250));
+    assert_eq!(retries[0].http_status, Some(503));
+}
+
+struct ReleaseShowsAssetAfterFirstRead {
+    reads: AtomicUsize,
+    asset: Value,
+}
+
+impl Respond for ReleaseShowsAssetAfterFirstRead {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        let assets = if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            Vec::new()
+        } else {
+            vec![self.asset.clone()]
+        };
+        ResponseTemplate::new(200).set_body_json(api_release(assets))
+    }
+}
+
+#[tokio::test]
+async fn upload_recovers_when_the_server_accepts_the_asset_but_returns_a_transient_error() {
+    let server = MockServer::start().await;
+    let bytes = b"accepted before response failure";
+    let name = "sample.deb";
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ReleaseShowsAssetAfterFirstRead {
+            reads: AtomicUsize::new(0),
+            asset: api_asset(name, 20, bytes),
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(502))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/assets/20"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let source = temp_path();
+    fs::write(&source, bytes).expect("source file can be written");
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
+    let asset = store(&server)
+        .await
+        .upload_asset("qq-v3.2.36", name, &source, &reporter)
+        .await
+        .expect("the accepted remote asset can be recovered");
+    fs::remove_file(source).expect("source file can be removed");
+
+    assert_eq!(asset.sha256(), Some(encode(Sha256::digest(bytes)).as_str()));
+    let events = capture.0.lock().expect("progress events lock");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == ProgressEventKind::AssetReusedVerified)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == ProgressEventKind::RetryBackoffStarted)
+    );
+}
+
+#[tokio::test]
+async fn upload_removes_a_starter_asset_left_by_a_gateway_failure_before_retrying() {
+    let server = MockServer::start().await;
+    let bytes = b"package after gateway failure";
+    let name = "sample.deb";
+    let mut incomplete_asset = api_asset(name, 20, b"");
+    incomplete_asset["state"] = json!("starter");
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ReleaseShowsAssetAfterFirstRead {
+            reads: AtomicUsize::new(0),
+            asset: incomplete_asset,
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(502))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/repos/owner/repo/releases/assets/20"))
+        .and(header("authorization", "Bearer secret-token"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(201).set_body_json(api_asset(name, 21, bytes)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/assets/21"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let source = temp_path();
+    fs::write(&source, bytes).expect("source file can be written");
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
+    store(&server)
+        .await
+        .upload_asset("qq-v3.2.36", name, &source, &reporter)
+        .await
+        .expect("incomplete GitHub starter asset can be removed and retried");
+    fs::remove_file(source).expect("source file can be removed");
+
+    let events = capture.0.lock().expect("progress events lock");
+    let retries = events
+        .iter()
+        .filter(|event| event.kind == ProgressEventKind::RetryBackoffStarted)
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].operation, Some(ProgressOperation::AssetUpload));
+    assert_eq!(retries[0].http_status, Some(502));
 }
 
 #[tokio::test]

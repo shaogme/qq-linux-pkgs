@@ -8,12 +8,12 @@ use std::{
 use hex::encode;
 use reqwest::{
     Body, Client, Response,
-    header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE},
+    header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION},
 };
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{File, remove_file},
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf, SeekFrom},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
 };
 use tokio_util::io::ReaderStream;
 
@@ -22,7 +22,7 @@ use qq_release_core::{
     ReleaseVersion,
 };
 
-use super::{ApiAsset, GitHubError, protocol::GitHubProtocol};
+use super::protocol::{ApiAsset, GetRequest, GitHubError, GitHubProtocol};
 
 pub(super) struct AssetDigest {
     pub(super) size: u64,
@@ -37,17 +37,35 @@ pub(super) struct AssetStreamRequest<'a> {
     pub(super) reporter: &'a ProgressHandle,
 }
 
+pub(super) struct AssetTransferRequest<'a> {
+    pub(super) asset: &'a ApiAsset,
+    pub(super) destination: Option<&'a Path>,
+    pub(super) progress_asset: ProgressAsset,
+    pub(super) version: &'a ReleaseVersion,
+    pub(super) reporter: &'a ProgressHandle,
+    pub(super) client: &'a Client,
+    pub(super) api_base_url: &'a str,
+    pub(super) owner: &'a str,
+    pub(super) repository: &'a str,
+    pub(super) token: &'a str,
+}
+
 pub(super) struct UploadFileRequest<'a> {
     pub(super) client: &'a Client,
     pub(super) url: String,
     pub(super) api_version: &'static str,
     pub(super) token: &'a str,
     pub(super) name: &'a str,
-    pub(super) file: File,
+    pub(super) path: &'a Path,
     pub(super) digest: &'a AssetDigest,
     pub(super) progress_asset: ProgressAsset,
     pub(super) version: &'a ReleaseVersion,
     pub(super) reporter: &'a ProgressHandle,
+}
+
+pub(super) enum UploadError {
+    GitHub(GitHubError),
+    Request { transient: bool, error: GitHubError },
 }
 
 struct CountingReader {
@@ -60,38 +78,93 @@ struct CountingReader {
     next_threshold: u64,
 }
 
+const MAX_ASSET_REDIRECTS: usize = 3;
+
 pub(super) struct AssetTransfer;
 
 impl AssetTransfer {
-    pub(super) async fn hash_path(path: &Path) -> Result<(File, AssetDigest), GitHubError> {
+    pub(super) async fn transfer_asset(
+        request: AssetTransferRequest<'_>,
+    ) -> Result<AssetDigest, GitHubError> {
+        let AssetTransferRequest {
+            asset,
+            destination,
+            progress_asset,
+            version,
+            reporter,
+            client,
+            api_base_url,
+            owner,
+            repository,
+            token,
+        } = request;
+        let response = Self::asset_content_response(
+            client,
+            token,
+            &format!(
+                "{api_base_url}/repos/{owner}/{repository}/releases/assets/{}",
+                asset.id
+            ),
+            reporter,
+        )
+        .await?;
+        let response = GitHubProtocol::require_success(response, "downloading a Release asset")?;
+        if let Some(length) = response.headers().get(CONTENT_LENGTH) {
+            let length = length
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or(GitHubError::InvalidApiResponse(
+                    "asset Content-Length was invalid",
+                ))?;
+            if length != asset.size {
+                return Err(GitHubError::SizeMismatch {
+                    name: asset.name.clone(),
+                });
+            }
+        }
+        Self::stream_asset(
+            response,
+            AssetStreamRequest {
+                asset,
+                destination,
+                progress_asset,
+                version,
+                reporter,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn hash_path(path: &Path) -> Result<AssetDigest, GitHubError> {
         let mut file = File::open(path).await.map_err(GitHubError::Io)?;
         let digest = hash_file(&mut file).await?;
-        file.seek(SeekFrom::Start(0))
-            .await
-            .map_err(GitHubError::Io)?;
         if digest.size == 0 {
             return Err(GitHubError::InvalidApiResponse(
                 "empty assets cannot be uploaded",
             ));
         }
-        Ok((file, digest))
+        Ok(digest)
     }
 
     pub(super) async fn upload_file(
         request: UploadFileRequest<'_>,
-    ) -> Result<Response, GitHubError> {
+    ) -> Result<Response, UploadError> {
         let UploadFileRequest {
             client,
             url,
             api_version,
             token,
             name,
-            file,
+            path,
             digest,
             progress_asset,
             version,
             reporter,
         } = request;
+        let file = File::open(path)
+            .await
+            .map_err(|error| UploadError::GitHub(GitHubError::Io(error)))?;
         let response = client
             .post(url)
             .query(&[("name", name)])
@@ -115,7 +188,66 @@ impl AssetTransfer {
             })))
             .send()
             .await
-            .map_err(|_| GitHubError::Request)?;
+            .map_err(|error| UploadError::Request {
+                transient: GitHubProtocol::is_transient_request_error(&error),
+                error: GitHubError::from_request("uploading a GitHub Release asset", &error),
+            })?;
+        Ok(response)
+    }
+
+    async fn asset_content_response(
+        client: &Client,
+        token: &str,
+        url: &str,
+        reporter: &ProgressHandle,
+    ) -> Result<Response, GitHubError> {
+        let response = GitHubProtocol::get_with_retry(
+            client,
+            token,
+            GetRequest {
+                url: url.to_owned(),
+                accept: "application/octet-stream",
+                authenticated: true,
+                operation: ProgressOperation::GitHubAssetRead,
+                reporter,
+            },
+        )
+        .await?;
+        Self::follow_asset_redirects(client, response, reporter).await
+    }
+
+    async fn follow_asset_redirects(
+        client: &Client,
+        mut response: Response,
+        reporter: &ProgressHandle,
+    ) -> Result<Response, GitHubError> {
+        let mut redirects = 0;
+        while GitHubProtocol::is_redirect(response.status()) {
+            if redirects == MAX_ASSET_REDIRECTS {
+                return Err(GitHubError::TooManyRedirects);
+            }
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or(GitHubError::InvalidApiResponse(
+                    "asset redirect did not include a Location header",
+                ))?;
+            let target = GitHubProtocol::trusted_asset_redirect(location)?;
+            response = GitHubProtocol::get_with_retry(
+                client,
+                "",
+                GetRequest {
+                    url: target.to_string(),
+                    accept: "application/octet-stream",
+                    authenticated: false,
+                    operation: ProgressOperation::GitHubAssetRead,
+                    reporter,
+                },
+            )
+            .await?;
+            redirects += 1;
+        }
         Ok(response)
     }
 
@@ -150,7 +282,9 @@ impl AssetTransfer {
                 Some(_) => u64::MAX,
                 None => 16 * 1024 * 1024,
             };
-            while let Some(chunk) = response.chunk().await.map_err(|_| GitHubError::Request)? {
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                GitHubError::from_request("reading GitHub Release asset content", &error)
+            })? {
                 size = size.saturating_add(chunk.len() as u64);
                 if size > asset.size {
                     return Err(GitHubError::SizeMismatch {

@@ -16,10 +16,10 @@ use qq_release_core::{
     ProbeBatch, ProbeCacheMode, ProbeDnsAttempt, ProbeDnsQueryKey, ProbeDnsRecord, ProbeDnsResult,
     ProbeDnsView, ProbeObservation, ProbeObservationData, ProbeProvider, ProbeProviderProfile,
     ProbeRecordType, ProbeRoute, ProbeRouteInput, ProbeRouteSource, ProbeScope, ProgressAsset,
-    ProgressEvent, ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressReporter,
-    REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseManifestInput, ReleaseStore, ReleaseVersion,
-    RemoteAsset, RemoteRelease, RemoteReleaseState, SourceConfig, SourcePolicy, SourceSnapshot,
-    UpstreamSource,
+    ProgressEvent, ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressRemoteState,
+    ProgressReporter, REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseManifestInput, ReleaseStore,
+    ReleaseVersion, RemoteAsset, RemoteRelease, RemoteReleaseState, SourceConfig, SourcePolicy,
+    SourceSnapshot, UpstreamSource,
 };
 use serde_json::{Value, to_value, to_vec};
 use sha2::{Digest, Sha256};
@@ -76,6 +76,7 @@ struct StoreState {
     downloads: usize,
     publishes: usize,
     fail_create_draft_once: bool,
+    fail_upload_once: bool,
     fail_publish_once: bool,
 }
 
@@ -136,6 +137,10 @@ impl MemoryStore {
 
     fn fail_next_publish(&self) {
         self.state.lock().expect("store lock").fail_publish_once = true;
+    }
+
+    fn fail_next_upload(&self) {
+        self.state.lock().expect("store lock").fail_upload_once = true;
     }
 
     fn fail_next_create_draft(&self) {
@@ -274,7 +279,14 @@ impl ReleaseStore for MemoryStore {
         _reporter: &ProgressHandle,
     ) -> Result<RemoteAsset, Self::Error> {
         let bytes = read(path).await.map_err(|_| TestError)?;
-        self.state.lock().expect("store lock").uploads += 1;
+        {
+            let mut state = self.state.lock().expect("store lock");
+            state.uploads += 1;
+            if state.fail_upload_once {
+                state.fail_upload_once = false;
+                return Err(TestError);
+            }
+        }
         self.add_asset(tag, name, bytes)
     }
 
@@ -993,6 +1005,36 @@ async fn draft_creation_network_errors_keep_the_network_failure_kind() {
         error.failed_version(),
         Some(&ReleaseVersion::parse("3.2.35").expect("version"))
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn candidate_failure_does_not_report_the_pre_draft_remote_state() {
+    let source = MemorySource::new("3.2.36");
+    let store = MemoryStore::default();
+    store.fail_next_upload();
+    let mut manifest = ArtifactManifest::new();
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
+
+    let error = publisher(&source, &store)
+        .run(&mut manifest, source.probe_batch(), options(), &reporter)
+        .await
+        .expect_err("the first package upload fails");
+
+    assert_eq!(error.stage(), "upload");
+    assert_eq!(store.stats().creates, 1);
+    let events = capture.0.lock().expect("progress events lock");
+    let draft_created = events
+        .iter()
+        .find(|event| event.kind == ProgressEventKind::DraftCreated)
+        .expect("draft creation is reported");
+    assert_eq!(draft_created.remote_state, Some(ProgressRemoteState::Draft));
+    let candidate_failed = events
+        .iter()
+        .find(|event| event.kind == ProgressEventKind::CandidateFailed)
+        .expect("candidate failure is reported");
+    assert_eq!(candidate_failed.remote_state, None);
 }
 
 #[cfg(test)]

@@ -156,6 +156,7 @@ fn api_asset(name: &str, id: u64, bytes: &[u8]) -> Value {
     json!({
         "id": id,
         "name": name,
+        "state": "uploaded",
         "size": bytes.len(),
         "browser_download_url": format!(
             "https://github.com/owner/repo/releases/download/qq-v3.2.36/{name}"
