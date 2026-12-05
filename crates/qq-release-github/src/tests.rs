@@ -1,3 +1,4 @@
+mod draft;
 mod progress;
 
 use std::{

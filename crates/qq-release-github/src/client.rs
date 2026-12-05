@@ -242,7 +242,8 @@ impl GitHubReleaseStore {
                 tag: tag.to_owned(),
             }
         })?;
-        if !self.tag_exists(tag, reporter).await? {
+        let tag_exists = self.tag_exists(tag, reporter).await?;
+        if !release.draft && !tag_exists {
             return Err(GitHubError::ReleaseTagMissing {
                 tag: tag.to_owned(),
             });
@@ -440,10 +441,13 @@ impl ReleaseStore for GitHubReleaseStore {
     ) -> Result<Option<RemoteRelease>, Self::Error> {
         let tag = format!("qq-v{version}");
         match self.release_by_tag(&tag, reporter).await? {
-            Some(release) if self.tag_exists(&tag, reporter).await? => {
+            Some(release) => {
+                let tag_exists = self.tag_exists(&tag, reporter).await?;
+                if !release.draft && !tag_exists {
+                    return Err(GitHubError::ReleaseTagMissing { tag });
+                }
                 self.remote_release(release, &tag).map(Some)
             }
-            Some(_) => Err(GitHubError::ReleaseTagMissing { tag }),
             None if self.tag_exists(&tag, reporter).await? => {
                 Err(GitHubError::TagWithoutRelease { tag })
             }
@@ -756,13 +760,13 @@ impl ReleaseStore for GitHubReleaseStore {
             return self.remote_release(release, tag);
         }
         let release_id = release.id;
-        let publish_candidate = ApiRelease {
-            id: release.id,
-            tag_name: release.tag_name.clone(),
-            draft: false,
-            assets: release.assets.clone(),
-        };
-        self.remote_release(publish_candidate, tag)?;
+        let draft_remote = self.remote_release(release, tag)?;
+        RemoteRelease::new(
+            draft_remote.version().clone(),
+            draft_remote.tag().to_owned(),
+            RemoteReleaseState::Published,
+            draft_remote.assets().to_vec(),
+        )?;
         let response = self
             .client
             .patch(self.api_url(&format!("releases/{release_id}")))
