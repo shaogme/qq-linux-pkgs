@@ -28,6 +28,7 @@ const API_VERSION: &str = "2022-11-28";
 const USER_AGENT: &str = "qq-release-github";
 const MAX_ASSET_REDIRECTS: usize = 3;
 const MAX_GET_ATTEMPTS: u32 = 3;
+const RELEASE_LIST_PAGE_SIZE: usize = 100;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -251,10 +252,35 @@ impl GitHubReleaseStore {
             .api_request(Method::GET, self.api_url(&format!("releases/tags/{tag}")))
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
+            return self.release_in_listing_by_tag(tag).await;
         }
         let response = require_success(response, "reading a Release")?;
         decode_json(response).await.map(Some)
+    }
+
+    async fn release_in_listing_by_tag(
+        &self,
+        tag: &str,
+    ) -> Result<Option<ApiRelease>, GitHubError> {
+        let mut page = 1_u32;
+        loop {
+            let url = self.api_url(&format!(
+                "releases?per_page={RELEASE_LIST_PAGE_SIZE}&page={page}"
+            ));
+            let response = self.api_request(Method::GET, url).await?;
+            let response = require_success(response, "listing Releases")?;
+            let releases: Vec<ApiRelease> = decode_json(response).await?;
+            let page_is_full = releases.len() == RELEASE_LIST_PAGE_SIZE;
+            if let Some(release) = releases.into_iter().find(|release| release.tag_name == tag) {
+                return Ok(Some(release));
+            }
+            if !page_is_full {
+                return Ok(None);
+            }
+            page = page.checked_add(1).ok_or(GitHubError::InvalidApiResponse(
+                "release listing page number overflowed",
+            ))?;
+        }
     }
 
     async fn tag_exists(&self, tag: &str) -> Result<bool, GitHubError> {

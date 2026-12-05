@@ -298,6 +298,7 @@ pcConfig client 保持 workspace 的 reqwest feature 集合不变，并关闭 re
 
 - 下载仅对网络超时、HTTP 408/425/429/5xx 等临时错误进行有限次数退避重试；确定性 4xx、版本不匹配、格式错误或哈希不匹配不重试或不绕过。
 - 运行开始时同时检查仓库级 Manifest、`qq-v<版本>` 标签和 GitHub Release。
+- GitHub 按 Tag 查询接口只返回已发布 Release；查找草稿时使用带认证的 Release 列表并按页匹配 Tag。
 - 若 Release 已发布而仓库 Manifest 尚未记录该版本，读取 Release 内清单并校验资产名称、大小和摘要；完全一致时补写仓库 Manifest，不重新上传。任一差异则停止并标记需人工修复。
 - 若同名草稿 Release 存在，只有清单和当前构建完全一致时才能续传；不匹配则失败并保留诊断信息，不自动覆盖。
 - 若仓库 Manifest 声称版本已发布但 Release 或标签缺失，记录状态不一致并停止自动发布，避免目录静默分叉。

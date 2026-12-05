@@ -108,6 +108,23 @@ async fn mount_tag_ref(server: &MockServer, status: u16) {
         .await;
 }
 
+async fn mount_release_listing_page(
+    server: &MockServer,
+    page: u32,
+    releases: Vec<Value>,
+    expected_requests: u64,
+) {
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases"))
+        .and(query_param("per_page", "100"))
+        .and(query_param("page", page.to_string()))
+        .and(header("authorization", "Bearer secret-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(releases))
+        .expect(expected_requests)
+        .mount(server)
+        .await;
+}
+
 fn api_release(tag: &str, draft: bool, assets: Vec<Value>) -> Value {
     json!({
         "id": 7,
@@ -240,6 +257,7 @@ async fn inspect_distinguishes_a_missing_release_from_an_orphan_tag() {
         .expect(1)
         .mount(&server)
         .await;
+    mount_release_listing_page(&server, 1, Vec::new(), 1).await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
         .respond_with(ResponseTemplate::new(404))
@@ -262,6 +280,7 @@ async fn inspect_distinguishes_a_missing_release_from_an_orphan_tag() {
         .respond_with(ResponseTemplate::new(404))
         .mount(&orphan_server)
         .await;
+    mount_release_listing_page(&orphan_server, 1, Vec::new(), 1).await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
         .respond_with(
@@ -279,6 +298,64 @@ async fn inspect_distinguishes_a_missing_release_from_an_orphan_tag() {
 }
 
 #[tokio::test]
+async fn inspect_and_upload_find_draft_releases_in_the_authenticated_paginated_listing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let first_page = vec![api_release("qq-v3.2.1", false, Vec::new()); 100];
+    mount_release_listing_page(&server, 1, first_page, 2).await;
+    mount_release_listing_page(
+        &server,
+        2,
+        vec![api_release("qq-v3.2.36", true, Vec::new())],
+        2,
+    )
+    .await;
+    mount_tag_ref(&server, 200).await;
+
+    let result = store(&server)
+        .await
+        .inspect(&version())
+        .await
+        .expect("draft release can be found in the release listing")
+        .expect("draft exists");
+
+    assert_eq!(result.state(), RemoteReleaseState::Draft);
+    let bytes = b"new draft package";
+    let name = "sample.deb";
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(201).set_body_json(api_asset(name, 19, bytes)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/assets/19"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let source = temp_path("draft-list-upload");
+    fs::write(&source, bytes).expect("source file can be written");
+    let result = store(&server)
+        .await
+        .upload_asset("qq-v3.2.36", name, &source)
+        .await
+        .expect("assets can be uploaded to a draft found in the listing");
+    fs::remove_file(source).expect("source file can be removed");
+
+    assert!(result.name() == name && result.size() == bytes.len() as u64);
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn creates_a_draft_release_with_manifest_reference() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -287,6 +364,7 @@ async fn creates_a_draft_release_with_manifest_reference() {
         .expect(1)
         .mount(&server)
         .await;
+    mount_release_listing_page(&server, 1, Vec::new(), 1).await;
     mount_tag_ref(&server, 404).await;
     Mock::given(method("POST"))
         .and(path("/repos/owner/repo/releases"))
