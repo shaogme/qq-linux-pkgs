@@ -8,7 +8,8 @@ use tokio::time::sleep;
 
 use qq_release_core::{
     ArtifactKey, CoreError, ProgressAsset, ProgressEventFactory, ProgressEventKind,
-    ProgressFailureKind, ProgressHandle, ProgressOperation, REQUIRED_ARTIFACTS, ReleaseVersion,
+    ProgressFailureKind, ProgressHandle, ProgressOperation, REQUIRED_ARTIFACTS, ReleaseStoreError,
+    ReleaseVersion,
 };
 
 const MAX_GET_ATTEMPTS: u32 = 3;
@@ -154,6 +155,83 @@ impl GitHubError {
             kind: RequestFailureKind::MissingResponse,
             status_code: None,
         }
+    }
+}
+
+impl ReleaseStoreError for GitHubError {
+    fn failure_kind(&self) -> ProgressFailureKind {
+        match self {
+            Self::MissingToken | Self::InvalidConfiguration => ProgressFailureKind::Configuration,
+            Self::Request {
+                kind:
+                    RequestFailureKind::Timeout
+                    | RequestFailureKind::Connect
+                    | RequestFailureKind::Body
+                    | RequestFailureKind::Other,
+                ..
+            } => ProgressFailureKind::Network,
+            Self::Request {
+                kind: RequestFailureKind::HttpStatus,
+                status_code,
+                ..
+            } => status_code
+                .and_then(|code| StatusCode::from_u16(code).ok())
+                .filter(|status| GitHubProtocol::is_transient_status(*status))
+                .map_or(ProgressFailureKind::RemoteState, |_| {
+                    ProgressFailureKind::Network
+                }),
+            Self::Request {
+                kind: RequestFailureKind::Decode,
+                ..
+            }
+            | Self::Json(_) => ProgressFailureKind::RemoteState,
+            Self::Request {
+                kind: RequestFailureKind::Builder,
+                ..
+            } => ProgressFailureKind::Configuration,
+            Self::Request {
+                kind: RequestFailureKind::Redirect | RequestFailureKind::MissingResponse,
+                ..
+            } => ProgressFailureKind::Internal,
+            Self::HttpStatus { status, .. } => {
+                if GitHubProtocol::is_transient_status(*status) {
+                    ProgressFailureKind::Network
+                } else {
+                    ProgressFailureKind::RemoteState
+                }
+            }
+            Self::TagWithoutRelease { .. }
+            | Self::ReleaseTagMissing { .. }
+            | Self::ReleaseNotFound { .. }
+            | Self::ReleaseAlreadyExists { .. }
+            | Self::ReleaseIsPublished { .. }
+            | Self::AssetNotFound { .. }
+            | Self::AssetConflict { .. } => ProgressFailureKind::RemoteState,
+            Self::SizeMismatch { .. }
+            | Self::DigestMismatch { .. }
+            | Self::InvalidTag
+            | Self::InvalidApiResponse(_)
+            | Self::UntrustedRedirect
+            | Self::TooManyRedirects
+            | Self::Core(_) => ProgressFailureKind::Validation,
+            Self::Io(_) => ProgressFailureKind::Filesystem,
+        }
+    }
+
+    fn diagnostic(&self) -> String {
+        self.to_string()
+    }
+
+    fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Request { status_code, .. } => *status_code,
+            Self::HttpStatus { status, .. } => Some(status.as_u16()),
+            _ => None,
+        }
+    }
+
+    fn request_error(&self) -> Option<String> {
+        matches!(self, Self::Request { .. }).then(|| self.to_string())
     }
 }
 

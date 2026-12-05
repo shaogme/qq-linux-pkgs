@@ -10,8 +10,8 @@ use std::{
 
 use hex::encode;
 use qq_release_core::{
-    ProgressEvent, ProgressEventKind, ProgressHandle, ProgressOperation, ProgressReporter,
-    ReleaseStore, ReleaseVersion,
+    ProgressEvent, ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressOperation,
+    ProgressReporter, ReleaseStore, ReleaseStoreError, ReleaseVersion,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -341,6 +341,53 @@ async fn upload_retries_temporary_api_failures_after_checking_for_a_completed_as
     assert_eq!(retries[0].max_attempts, Some(3));
     assert_eq!(retries[0].retry_delay_ms, Some(250));
     assert_eq!(retries[0].http_status, Some(503));
+}
+
+#[tokio::test]
+async fn upload_error_exposes_safe_http_diagnostics_and_remote_state_classification() {
+    let server = MockServer::start().await;
+    let bytes = b"rejected package";
+    let name = "sample.deb";
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(api_release(Vec::new())))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(422))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let source = temp_path();
+    fs::write(&source, bytes).expect("source file can be written");
+    let reporter: ProgressHandle = Arc::new(RecordingReporter::default());
+    let error = store(&server)
+        .await
+        .upload_asset("qq-v3.2.36", name, &source, &reporter)
+        .await
+        .expect_err("a rejected upload is surfaced to the caller");
+    fs::remove_file(source).expect("source file can be removed");
+
+    assert_eq!(
+        ReleaseStoreError::failure_kind(&error),
+        ProgressFailureKind::RemoteState
+    );
+    assert_eq!(
+        ReleaseStoreError::diagnostic(&error),
+        "GitHub API returned HTTP 422 Unprocessable Entity while uploading a Release asset"
+    );
+    assert_eq!(ReleaseStoreError::request_error(&error), None);
 }
 
 struct ReleaseShowsAssetAfterFirstRead {

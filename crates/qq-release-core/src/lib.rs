@@ -20,7 +20,9 @@ pub use domain::{
 };
 pub use manifest::{ArtifactManifest, ReleaseManifest};
 pub use policy::{ReleaseBatchPlan, ReleasePolicy};
-pub use ports::{ReleaseStore, RemoteAsset, RemoteRelease, RemoteReleaseState, UpstreamSource};
+pub use ports::{
+    ReleaseStore, ReleaseStoreError, RemoteAsset, RemoteRelease, RemoteReleaseState, UpstreamSource,
+};
 pub use probe::{
     ProbeAddressFamily, ProbeBatch, ProbeCacheMode, ProbeConflict, ProbeDiagnostic,
     ProbeDiagnosticSeverity, ProbeDnsAttempt, ProbeDnsQueryKey, ProbeDnsRecord, ProbeDnsResult,

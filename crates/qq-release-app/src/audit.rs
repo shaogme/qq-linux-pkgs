@@ -243,13 +243,7 @@ impl ReleaseAuditor {
                 reporter,
             )
             .await
-            .map_err(|error| {
-                if options.stage == "draft" {
-                    AppError::network_failure(options.stage, error)
-                } else {
-                    AppError::failure(options.stage, error)
-                }
-            })?;
+            .map_err(|error| AppError::store_failure(options.stage, &error))?;
         if downloaded.name() != options.expected_asset.name()
             || downloaded.download_url() != options.expected_asset.download_url()
             || downloaded.size() != options.expected_asset.size()

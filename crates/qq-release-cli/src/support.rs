@@ -22,6 +22,9 @@ use tracing::{error, info, warn};
 struct CliFailureDetails {
     summary: String,
     request_error: Option<String>,
+    error_detail: Option<String>,
+    asset_key: Option<String>,
+    http_status: Option<u16>,
     observed_versions: Vec<ReleaseVersion>,
     published_versions: Vec<ReleaseVersion>,
     failed_version: Option<ReleaseVersion>,
@@ -77,6 +80,9 @@ impl CliFailure {
             details: Box::new(CliFailureDetails {
                 summary: safe_summary(summary.into()),
                 request_error: None,
+                error_detail: None,
+                asset_key: None,
+                http_status: None,
                 observed_versions: Vec::new(),
                 published_versions: Vec::new(),
                 failed_version: None,
@@ -95,8 +101,11 @@ impl CliFailure {
                 .failure_kind()
                 .unwrap_or_else(|| failure_kind_for_stage(error.stage())),
             details: Box::new(CliFailureDetails {
-                summary: "application operation failed".to_owned(),
-                request_error: safe_request_error_summary(error.summary()),
+                summary: safe_summary(error.summary().to_owned()),
+                request_error: error.request_error().and_then(safe_request_error_summary),
+                error_detail: Some(safe_summary(error.summary().to_owned())),
+                asset_key: error.failed_asset().map(asset_name),
+                http_status: error.http_status(),
                 observed_versions: error.observed_versions().to_vec(),
                 published_versions: error.published_versions().to_vec(),
                 failed_version: error.failed_version().cloned(),
@@ -149,6 +158,9 @@ impl CliFailure {
             manifest_persisted = ?self.manifest_persisted(),
             state_persisted = ?self.state_persisted(),
             request_error = ?self.details.request_error,
+            error_detail = ?self.details.error_detail,
+            asset_key = ?self.details.asset_key,
+            http_status = ?self.details.http_status,
             secondary_stages = ?self.secondary_stages(),
             "QQ release check failed"
         );
@@ -458,9 +470,9 @@ fn failure_kind_for_stage(stage: &'static str) -> ProgressFailureKind {
             ProgressFailureKind::Filesystem
         }
         "pcconfig_probe" => ProgressFailureKind::Probe,
-        "download" | "upload" | "publication" => ProgressFailureKind::Network,
-        "remote_inspection" | "release_audit" => ProgressFailureKind::RemoteState,
-        "validation" | "manifest" | "discovery" | "policy" | "draft" | "recovery" => {
+        "download" => ProgressFailureKind::Network,
+        "remote_inspection" | "release_audit" | "publication" => ProgressFailureKind::RemoteState,
+        "validation" | "manifest" | "discovery" | "policy" | "draft" | "recovery" | "upload" => {
             ProgressFailureKind::Validation
         }
         "state" => ProgressFailureKind::Serialization,
@@ -780,6 +792,10 @@ mod tests {
             CliFailure::new("draft", "draft does not match the candidate").failure_kind_label(),
             "validation"
         );
+        assert_eq!(
+            CliFailure::new("upload", "asset metadata did not match").failure_kind_label(),
+            "validation"
+        );
     }
 
     #[test]
@@ -797,6 +813,7 @@ mod tests {
             "operation",
             "failure_kind",
             "asset_key",
+            "http_status",
             "version",
             "failed_version",
             "latest_version",
@@ -809,7 +826,6 @@ mod tests {
             "next_attempt",
             "max_attempts",
             "retry_delay_ms",
-            "http_status",
             "route_sequence",
             "remote_state",
             "status",
@@ -835,6 +851,7 @@ mod tests {
             "stage",
             "secondary_stages",
             "request_error",
+            "error_detail",
         ];
         const REDACTED_VALUES: &[&str] = &[
             "route-host-secret.invalid",

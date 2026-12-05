@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use thiserror::Error;
 
-use qq_release_core::{ProgressFailureKind, ReleaseVersion};
+use qq_release_core::{ProgressAsset, ProgressFailureKind, ReleaseStoreError, ReleaseVersion};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationOutcome {
@@ -27,6 +27,9 @@ struct AppProgress {
     observed_versions: Vec<ReleaseVersion>,
     published_versions: Vec<ReleaseVersion>,
     failed_version: Option<ReleaseVersion>,
+    failed_asset: Option<ProgressAsset>,
+    request_error: Option<String>,
+    http_status: Option<u16>,
 }
 
 #[derive(Debug, Error)]
@@ -52,35 +55,28 @@ impl RunOptions {
 
 impl AppError {
     pub(crate) fn failure(stage: &'static str, error: impl Display) -> Self {
-        let message = error.to_string();
-        let normalized = message.to_ascii_lowercase();
-        let summary = if message.len() > 512
-            || message.contains(['\n', '\r', '?'])
-            || normalized.contains("http://")
-            || normalized.contains("https://")
-            || normalized.contains("token")
-            || normalized.contains("authorization")
-            || normalized.contains("bearer ")
-        {
-            format!("operation failed during {stage}")
-        } else {
-            message
-        };
         Self {
             stage,
-            summary,
+            summary: safe_diagnostic(stage, error.to_string()),
             failure_kind: None,
             progress: Box::new(AppProgress {
                 observed_versions: Vec::new(),
                 published_versions: Vec::new(),
                 failed_version: None,
+                failed_asset: None,
+                request_error: None,
+                http_status: None,
             }),
         }
     }
 
-    pub(crate) fn network_failure(stage: &'static str, error: impl Display) -> Self {
-        let mut failure = Self::failure(stage, error);
-        failure.failure_kind = Some(ProgressFailureKind::Network);
+    pub(crate) fn store_failure(stage: &'static str, error: &impl ReleaseStoreError) -> Self {
+        let mut failure = Self::failure(stage, error.diagnostic());
+        failure.failure_kind = Some(error.failure_kind());
+        failure.progress.request_error = error
+            .request_error()
+            .map(|diagnostic| safe_diagnostic(stage, diagnostic));
+        failure.progress.http_status = error.http_status();
         failure
     }
 
@@ -93,8 +89,16 @@ impl AppError {
                 observed_versions: Vec::new(),
                 published_versions: Vec::new(),
                 failed_version: None,
+                failed_asset: None,
+                request_error: None,
+                http_status: None,
             }),
         }
+    }
+
+    pub(crate) fn with_failed_asset(mut self, asset: ProgressAsset) -> Self {
+        self.progress.failed_asset = Some(asset);
+        self
     }
 
     pub(crate) fn with_progress(
@@ -107,6 +111,18 @@ impl AppError {
         self.progress.published_versions = published_versions;
         self.progress.failed_version = failed_version;
         self
+    }
+
+    pub fn failed_asset(&self) -> Option<ProgressAsset> {
+        self.progress.failed_asset
+    }
+
+    pub fn request_error(&self) -> Option<&str> {
+        self.progress.request_error.as_deref()
+    }
+
+    pub fn http_status(&self) -> Option<u16> {
+        self.progress.http_status
     }
 
     pub fn stage(&self) -> &'static str {
@@ -131,5 +147,21 @@ impl AppError {
 
     pub fn failed_version(&self) -> Option<&ReleaseVersion> {
         self.progress.failed_version.as_ref()
+    }
+}
+
+fn safe_diagnostic(stage: &str, message: String) -> String {
+    let normalized = message.to_ascii_lowercase();
+    if message.len() > 512
+        || message.contains(['\n', '\r', '?'])
+        || normalized.contains("http://")
+        || normalized.contains("https://")
+        || normalized.contains("token")
+        || normalized.contains("authorization")
+        || normalized.contains("bearer ")
+    {
+        format!("operation failed during {stage}")
+    } else {
+        message
     }
 }

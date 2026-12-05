@@ -102,7 +102,7 @@ where
                 .inspect(&snapshot.source_config.version, reporter)
                 .await
                 .map_err(|error| {
-                    AppError::failure("remote_inspection", error).with_progress(
+                    AppError::store_failure("remote_inspection", &error).with_progress(
                         observed_versions.clone(),
                         Vec::new(),
                         Some(snapshot.source_config.version.clone()),
@@ -234,6 +234,10 @@ where
             if let Err(error) = result {
                 let mut failed = ProgressEventFactory::event(ProgressEventKind::CandidateFailed);
                 failed.version = Some(version.clone());
+                failed.asset = error.failed_asset();
+                failed.operation = error.failed_asset().map(|_| ProgressOperation::AssetUpload);
+                failed.failure_kind = error.failure_kind();
+                failed.http_status = error.http_status();
                 failed.remote_state = was_published.then_some(ProgressRemoteState::Published);
                 reporter.report(failed);
                 return Err(error.with_progress(
@@ -296,7 +300,7 @@ where
                 .store
                 .create_draft(&observed_version, reporter)
                 .await
-                .map_err(|error| AppError::network_failure("draft", error))?,
+                .map_err(|error| AppError::store_failure("draft", &error))?,
         };
         if create_draft {
             let mut created = ProgressEventFactory::event(ProgressEventKind::DraftCreated);
@@ -336,7 +340,7 @@ where
             .store
             .publish(&tag, reporter)
             .await
-            .map_err(|error| AppError::failure("publication", error))?;
+            .map_err(|error| AppError::store_failure("publication", &error))?;
         if published.state() != RemoteReleaseState::Published
             || published.version() != &observed_version
             || published.tag() != tag
@@ -390,7 +394,7 @@ where
                 .store
                 .inspect(indexed.version(), reporter)
                 .await
-                .map_err(|error| AppError::failure("release_audit", error))?
+                .map_err(|error| AppError::store_failure("release_audit", &error))?
                 .ok_or_else(|| {
                     AppError::invariant(
                         "release_audit",
@@ -553,7 +557,10 @@ where
                 .store
                 .upload_asset(draft.tag(), &name, &package.path, reporter)
                 .await
-                .map_err(|error| AppError::failure("upload", error))?;
+                .map_err(|error| {
+                    AppError::store_failure("upload", &error)
+                        .with_failed_asset(ProgressAsset::Package(artifact.key))
+                })?;
             if remote.name() != name
                 || remote.size() != package.size
                 || remote.sha256() != Some(package.sha256.as_str())
@@ -647,7 +654,10 @@ where
             .store
             .upload_asset(draft.tag(), "manifest.json", path, reporter)
             .await
-            .map_err(|error| AppError::failure("upload", error))?;
+            .map_err(|error| {
+                AppError::store_failure("upload", &error)
+                    .with_failed_asset(ProgressAsset::ReleaseManifest)
+            })?;
         if uploaded.name() != "manifest.json" || uploaded.size() != metadata.len() {
             return Err(AppError::invariant(
                 "upload",

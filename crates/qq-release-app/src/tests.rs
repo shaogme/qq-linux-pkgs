@@ -16,16 +16,16 @@ use qq_release_core::{
     ProbeBatch, ProbeCacheMode, ProbeDnsAttempt, ProbeDnsQueryKey, ProbeDnsRecord, ProbeDnsResult,
     ProbeDnsView, ProbeObservation, ProbeObservationData, ProbeProvider, ProbeProviderProfile,
     ProbeRecordType, ProbeRoute, ProbeRouteInput, ProbeRouteSource, ProbeScope, ProgressAsset,
-    ProgressEvent, ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressRemoteState,
-    ProgressReporter, REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseManifestInput, ReleaseStore,
-    ReleaseVersion, RemoteAsset, RemoteRelease, RemoteReleaseState, SourceConfig, SourcePolicy,
-    SourceSnapshot, UpstreamSource,
+    ProgressEvent, ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressOperation,
+    ProgressRemoteState, ProgressReporter, REQUIRED_ARTIFACTS, ReleaseManifest,
+    ReleaseManifestInput, ReleaseStore, ReleaseStoreError, ReleaseVersion, RemoteAsset,
+    RemoteRelease, RemoteReleaseState, SourceConfig, SourcePolicy, SourceSnapshot, UpstreamSource,
 };
 use serde_json::{Value, to_value, to_vec};
 use sha2::{Digest, Sha256};
 use tokio::fs::{read, write};
 
-use crate::{PublicationOutcome, ReleasePublisher, RunOptions};
+use crate::{AppError, PublicationOutcome, ReleasePublisher, RunOptions};
 
 const PUBLISHED_AT: &str = "2026-12-04T03:17:00Z";
 
@@ -59,6 +59,61 @@ impl Display for TestError {
 }
 
 impl Error for TestError {}
+
+impl ReleaseStoreError for TestError {
+    fn failure_kind(&self) -> ProgressFailureKind {
+        ProgressFailureKind::Network
+    }
+
+    fn diagnostic(&self) -> String {
+        self.to_string()
+    }
+}
+
+#[derive(Debug)]
+struct HttpTestError;
+
+impl Display for HttpTestError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str(
+            "GitHub API returned HTTP 422 Unprocessable Entity while uploading a Release asset",
+        )
+    }
+}
+
+impl Error for HttpTestError {}
+
+impl ReleaseStoreError for HttpTestError {
+    fn failure_kind(&self) -> ProgressFailureKind {
+        ProgressFailureKind::RemoteState
+    }
+
+    fn diagnostic(&self) -> String {
+        self.to_string()
+    }
+
+    fn http_status(&self) -> Option<u16> {
+        Some(422)
+    }
+}
+
+#[test]
+fn store_failures_preserve_safe_diagnostics_and_asset_identity() {
+    let error = AppError::store_failure("upload", &HttpTestError)
+        .with_failed_asset(ProgressAsset::Package(REQUIRED_ARTIFACTS[0]));
+
+    assert_eq!(error.failure_kind(), Some(ProgressFailureKind::RemoteState));
+    assert_eq!(
+        error.summary(),
+        "GitHub API returned HTTP 422 Unprocessable Entity while uploading a Release asset"
+    );
+    assert_eq!(error.http_status(), Some(422));
+    assert_eq!(error.request_error(), None);
+    assert_eq!(
+        error.failed_asset(),
+        Some(ProgressAsset::Package(REQUIRED_ARTIFACTS[0]))
+    );
+}
 
 #[derive(Clone)]
 struct MemorySource {
@@ -1023,6 +1078,12 @@ async fn candidate_failure_does_not_report_the_pre_draft_remote_state() {
         .expect_err("the first package upload fails");
 
     assert_eq!(error.stage(), "upload");
+    assert_eq!(error.failure_kind(), Some(ProgressFailureKind::Network));
+    assert_eq!(error.summary(), "test adapter error");
+    assert_eq!(
+        error.failed_asset(),
+        Some(ProgressAsset::Package(REQUIRED_ARTIFACTS[0]))
+    );
     assert_eq!(store.stats().creates, 1);
     let events = capture.0.lock().expect("progress events lock");
     let draft_created = events
@@ -1035,6 +1096,18 @@ async fn candidate_failure_does_not_report_the_pre_draft_remote_state() {
         .find(|event| event.kind == ProgressEventKind::CandidateFailed)
         .expect("candidate failure is reported");
     assert_eq!(candidate_failed.remote_state, None);
+    assert_eq!(
+        candidate_failed.asset,
+        Some(ProgressAsset::Package(REQUIRED_ARTIFACTS[0]))
+    );
+    assert_eq!(
+        candidate_failed.operation,
+        Some(ProgressOperation::AssetUpload)
+    );
+    assert_eq!(
+        candidate_failed.failure_kind,
+        Some(ProgressFailureKind::Network)
+    );
 }
 
 #[cfg(test)]

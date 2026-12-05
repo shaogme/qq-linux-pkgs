@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::{
     CoreError, DiscoveredArtifact, DownloadedArtifact, ProbeAddressFamily, ProbeBatch,
-    ProgressHandle, REQUIRED_ARTIFACTS, ReleaseVersion,
+    ProgressFailureKind, ProgressHandle, REQUIRED_ARTIFACTS, ReleaseVersion,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -302,8 +302,24 @@ pub trait UpstreamSource {
     ) -> impl Future<Output = Result<DownloadedArtifact, Self::Error>> + Send + 'a;
 }
 
+/// Provides safe diagnostics and failure categories for release-store operations.
+pub trait ReleaseStoreError: Error + Send + Sync + 'static {
+    fn failure_kind(&self) -> ProgressFailureKind;
+
+    /// Returns a concise message with credentials, signed URLs, and response bodies removed.
+    fn diagnostic(&self) -> String;
+
+    fn http_status(&self) -> Option<u16> {
+        None
+    }
+
+    fn request_error(&self) -> Option<String> {
+        None
+    }
+}
+
 pub trait ReleaseStore {
-    type Error: Error + Send + Sync + 'static;
+    type Error: ReleaseStoreError;
 
     fn inspect<'a>(
         &'a self,
