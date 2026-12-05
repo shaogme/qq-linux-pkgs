@@ -3,11 +3,11 @@ mod transfer;
 
 pub use protocol::{GitHubError, RequestFailureKind};
 
-use std::{env, path::Path, time::Duration};
+use std::{collections::BTreeMap, env, path::Path, time::Duration};
 
 use reqwest::{Client, Method, Response, StatusCode, header::ACCEPT, redirect::Policy};
 use serde_json::json;
-use tokio::time::sleep;
+use tokio::{sync::Mutex, time::sleep};
 
 use qq_release_core::{
     ProgressAsset, ProgressEventFactory, ProgressEventKind, ProgressHandle, ProgressOperation,
@@ -35,6 +35,7 @@ pub struct GitHubReleaseStore {
     api_base_url: String,
     upload_base_url: String,
     client: Client,
+    created_drafts: Mutex<BTreeMap<String, ApiRelease>>,
 }
 
 struct ExistingUploadRequest<'a> {
@@ -105,6 +106,7 @@ impl GitHubReleaseStore {
             api_base_url: api_base_url.trim_end_matches('/').to_owned(),
             upload_base_url: upload_base_url.trim_end_matches('/').to_owned(),
             client,
+            created_drafts: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -130,6 +132,10 @@ impl GitHubReleaseStore {
             "{}/repos/{}/{}/releases/{release_id}/assets",
             self.upload_base_url, self.owner, self.repository
         )
+    }
+
+    async fn created_draft(&self, tag: &str) -> Option<ApiRelease> {
+        self.created_drafts.lock().await.get(tag).cloned()
     }
 
     async fn api_request(
@@ -459,7 +465,9 @@ impl ReleaseStore for GitHubReleaseStore {
                 "new Release was not returned as a draft",
             ));
         }
-        self.remote_release(api_release, &tag)
+        let remote = self.remote_release(api_release.clone(), &tag)?;
+        self.created_drafts.lock().await.insert(tag, api_release);
+        Ok(remote)
     }
 
     async fn upload_asset(
@@ -471,7 +479,10 @@ impl ReleaseStore for GitHubReleaseStore {
     ) -> Result<RemoteAsset, Self::Error> {
         let version = GitHubProtocol::version_from_tag(tag)?;
         let progress_asset = GitHubProtocol::asset_identity(name, &version);
-        let release = self.release_for_tag(tag, reporter).await?;
+        let release = match self.created_draft(tag).await {
+            Some(release) => release,
+            None => self.release_for_tag(tag, reporter).await?,
+        };
         if !release.draft {
             return Err(GitHubError::ReleaseIsPublished {
                 tag: tag.to_owned(),

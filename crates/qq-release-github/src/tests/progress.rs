@@ -75,6 +75,89 @@ fn temp_path() -> PathBuf {
 }
 
 #[tokio::test]
+async fn upload_uses_the_release_id_returned_when_the_draft_was_created() {
+    let server = MockServer::start().await;
+    let bytes = b"first package after draft creation";
+    let name = "sample.deb";
+    let tag = "qq-v3.2.35";
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/releases/tags/{tag}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases"))
+        .and(query_param("per_page", "100"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<Value>::new()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/git/ref/tags/{tag}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 7,
+            "tag_name": tag,
+            "draft": true,
+            "assets": [],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 21,
+            "name": name,
+            "state": "uploaded",
+            "size": bytes.len(),
+            "browser_download_url": format!(
+                "https://github.com/owner/repo/releases/download/{tag}/{name}"
+            ),
+            "digest": format!("sha256:{}", encode(Sha256::digest(bytes))),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/assets/21"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = store(&server).await;
+    let reporter: ProgressHandle = Arc::new(RecordingReporter::default());
+    let draft = store
+        .create_draft(
+            &ReleaseVersion::parse("3.2.35").expect("valid version"),
+            &reporter,
+        )
+        .await
+        .expect("draft can be created");
+    let source = temp_path();
+    fs::write(&source, bytes).expect("source file can be written");
+    let uploaded = store
+        .upload_asset(draft.tag(), name, &source, &reporter)
+        .await
+        .expect("the returned release ID is used before draft listing catches up");
+    fs::remove_file(source).expect("source file can be removed");
+
+    assert_eq!(uploaded.name(), name);
+    assert_eq!(uploaded.size(), bytes.len() as u64);
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn get_retry_reports_the_failed_attempt_and_safe_operation() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

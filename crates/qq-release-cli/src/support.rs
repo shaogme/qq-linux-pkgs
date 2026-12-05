@@ -673,6 +673,26 @@ fn safe_request_error_summary(summary: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[test]
+fn request_error_diagnostics_are_specific_and_redacted() {
+    let diagnostic = "GitHub request failed during uploading an asset: Timeout, HTTP status None";
+    assert_eq!(
+        safe_request_error_summary(diagnostic),
+        Some(diagnostic.to_owned())
+    );
+    assert_eq!(
+        safe_request_error_summary(
+            "GitHub request failed during upload: https://example.invalid?token=secret"
+        ),
+        Some("operation failed; details withheld".to_owned())
+    );
+    assert_eq!(
+        safe_request_error_summary("application operation failed"),
+        None
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use std::{
         fs::{read, read_dir},
@@ -759,26 +779,6 @@ mod tests {
         assert_eq!(
             CliFailure::new("draft", "draft does not match the candidate").failure_kind_label(),
             "validation"
-        );
-    }
-
-    #[test]
-    fn request_error_diagnostics_are_specific_and_redacted() {
-        let diagnostic =
-            "GitHub request failed during uploading an asset: Timeout, HTTP status None";
-        assert_eq!(
-            super::safe_request_error_summary(diagnostic),
-            Some(diagnostic.to_owned())
-        );
-        assert_eq!(
-            super::safe_request_error_summary(
-                "GitHub request failed during upload: https://example.invalid?token=secret"
-            ),
-            Some("operation failed; details withheld".to_owned())
-        );
-        assert_eq!(
-            super::safe_request_error_summary("application operation failed"),
-            None
         );
     }
 
