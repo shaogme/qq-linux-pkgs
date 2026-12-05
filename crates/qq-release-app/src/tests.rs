@@ -635,6 +635,9 @@ async fn newer_failure_preserves_older_release_and_stops_the_batch() {
         .await
         .expect_err("the second version fails");
 
+    assert_eq!(error.stage(), "download");
+    assert!(error.summary().contains("QQ_3.2.36_261202_amd64_01.deb"));
+    assert!(error.summary().contains("test adapter error"));
     let first_version = ReleaseVersion::parse("3.2.35").expect("version");
     assert_eq!(error.published_versions(), vec![first_version.clone()]);
     assert_eq!(

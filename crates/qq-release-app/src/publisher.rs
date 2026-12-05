@@ -375,7 +375,12 @@ where
                 .source
                 .download_verified(artifact, &destination)
                 .await
-                .map_err(|error| AppError::failure("download", error))?;
+                .map_err(|error| {
+                    AppError::failure(
+                        "download",
+                        format!("{}: {error}", artifact.upstream_filename),
+                    )
+                })?;
             self.policy
                 .validate_downloaded_artifact(artifact, &package)
                 .map_err(|error| AppError::failure("validation", error))?;

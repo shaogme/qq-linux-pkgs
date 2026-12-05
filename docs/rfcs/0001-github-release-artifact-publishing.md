@@ -265,7 +265,7 @@ pcConfig client 保持 workspace 的 reqwest feature 集合不变，并关闭 re
 4. 对全部安全连接路由并发执行九项缓存/编码矩阵，同一路由串行。所有请求固定官方 URL 主机、HTTP Host、TLS SNI 和证书身份，禁用代理及任何重定向。普通 DNS/HTTP/解压/来源失败保留部分观测并使批次不完整。
 5. 无论批次完整与否，CLI 都先原子写入 schema v1 报告。只有报告写入成功且批次完整、无冲突时才进入版本策略。对所有版本配置先校验，再按语义版本筛选；低于 `3.2.35` 的版本仅作为观察值。空 Manifest 必须同时包含 `3.2.35` 与 `3.2.36`；非空 Manifest 只考虑高于 `latest_version` 的候选。
 6. 探测与筛选成功后，审计 Manifest 已索引的 Release，并对候选执行只读远端 tag/Release 检查。已发布但未索引的 Release 只有在 Release manifest、资产名称/大小/摘要及当前来源快照核验一致后才可恢复；远端冲突在签名或下载前失败。
-7. Rust app 按语义版本升序逐项调用来源端口下载资产；每项均校验版本、架构、格式、来源和传输完整性。每个文件检查 HTTP 200、`Content-Length`（若提供）、SHA-256 和格式结构；DEB 检查 ar 成员，AppImage 检查 ELF 位数和架构，RPM 检查 header 及包内版本/架构，不验证发布者签名。临时目录由 app 持有。
+7. Rust app 按语义版本升序逐项调用来源端口下载资产；每项均校验版本、架构、格式、来源和传输完整性。每个文件检查 HTTP 200、`Content-Length`（若提供）、SHA-256 和格式结构；DEB 检查 ar 成员，AppImage 检查 ELF 位数和架构，RPM 检查 header 及包内版本/架构，不验证发布者签名。RPM 的 `Version` 必须等于发现版本，或为该版本后接下划线和纯数字的腾讯内部构建号，例如 `3.2.35_54395` 对应发现版本 `3.2.35`。临时目录由 app 持有。
 8. 将该版本全部资产及 `manifest.json` 上传到 GitHub Release 草稿；核验远端资产后才发布。每完成一个版本并确认远端成功后，才更新运行中的 Artifact Manifest 和 `published_versions`。后续版本失败时，保留此前完成的 Manifest 更新并写出 `failed` 状态。
 9. 报告目录在 `always()` 清理步骤中删除，不上传或提交报告 artifact。最终状态更新步骤必须在主处理步骤失败时仍运行。主流程成功时提交 Manifest 与检查状态；无新版本时仅更新检查状态。主流程失败时提交 CLI 已成功更新的 Manifest（若此前版本已完成）和 `failed` 状态，不把未完成版本写入 Manifest。若状态文件无法推送，工作流必须失败并输出可操作错误。
 

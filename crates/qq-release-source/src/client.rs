@@ -63,8 +63,8 @@ pub enum SourceError {
     InvalidSigningResponse,
     #[error("package download was incomplete")]
     IncompleteDownload,
-    #[error("downloaded package format, version, or architecture is invalid")]
-    InvalidPackage,
+    #[error("downloaded package is invalid: {reason}")]
+    InvalidPackage { reason: &'static str },
     #[error("local package file operation failed")]
     FileOperation(#[source] io::Error),
 }

@@ -7,7 +7,7 @@ use std::{
 
 use rpm::PackageMetadata;
 
-use qq_release_core::{Architecture, DiscoveredArtifact, PackageFormat};
+use qq_release_core::{Architecture, DiscoveredArtifact, PackageFormat, ReleaseVersion};
 
 use crate::SourceError;
 
@@ -40,9 +40,13 @@ fn validate_deb(path: &Path) -> Result<(), SourceError> {
     let mut magic = [0; DEB_MAGIC.len()];
     package
         .read_exact(&mut magic)
-        .map_err(|_| SourceError::InvalidPackage)?;
+        .map_err(|_| SourceError::InvalidPackage {
+            reason: "DEB ar signature is truncated",
+        })?;
     if &magic != DEB_MAGIC {
-        return Err(SourceError::InvalidPackage);
+        return Err(SourceError::InvalidPackage {
+            reason: "DEB ar signature is invalid",
+        });
     }
 
     let mut found_debian_binary = false;
@@ -53,45 +57,75 @@ fn validate_deb(path: &Path) -> Result<(), SourceError> {
         let mut header = [0; AR_HEADER_SIZE as usize];
         package
             .read_exact(&mut header)
-            .map_err(|_| SourceError::InvalidPackage)?;
+            .map_err(|_| SourceError::InvalidPackage {
+                reason: "DEB archive member header is truncated",
+            })?;
         if &header[58..60] != b"`\n" {
-            return Err(SourceError::InvalidPackage);
+            return Err(SourceError::InvalidPackage {
+                reason: "DEB archive member header has an invalid trailer",
+            });
         }
         let name = from_utf8(&header[..16])
-            .map_err(|_| SourceError::InvalidPackage)?
+            .map_err(|_| SourceError::InvalidPackage {
+                reason: "DEB archive member name is not UTF-8",
+            })?
             .trim()
             .trim_end_matches('/');
         let member_size = from_utf8(&header[48..58])
-            .map_err(|_| SourceError::InvalidPackage)?
+            .map_err(|_| SourceError::InvalidPackage {
+                reason: "DEB archive member size is invalid",
+            })?
             .trim()
             .parse::<u64>()
-            .map_err(|_| SourceError::InvalidPackage)?;
+            .map_err(|_| SourceError::InvalidPackage {
+                reason: "DEB archive member size is invalid",
+            })?;
         let member_start = package.stream_position().map_err(SourceError::from)?;
         let member_end = member_start
             .checked_add(member_size)
             .filter(|end| *end <= file_size)
-            .ok_or(SourceError::InvalidPackage)?;
+            .ok_or(SourceError::InvalidPackage {
+                reason: "DEB archive member exceeds file size",
+            })?;
 
         match name {
             "debian-binary" => {
                 if member_count != 0 || found_debian_binary || member_size != 4 {
-                    return Err(SourceError::InvalidPackage);
+                    return Err(SourceError::InvalidPackage {
+                        reason: "DEB debian-binary member is missing, duplicated, or misplaced",
+                    });
                 }
                 let mut version = [0; 4];
                 package
                     .read_exact(&mut version)
-                    .map_err(|_| SourceError::InvalidPackage)?;
+                    .map_err(|_| SourceError::InvalidPackage {
+                        reason: "DEB debian-binary member is truncated",
+                    })?;
                 found_debian_binary = version == *b"2.0\n";
             }
             name if is_tar_member(name, "control") => {
-                if !found_debian_binary || found_control || found_data {
-                    return Err(SourceError::InvalidPackage);
+                if !found_debian_binary {
+                    return Err(SourceError::InvalidPackage {
+                        reason: "DEB control archive member is misplaced",
+                    });
+                }
+                if found_control || found_data {
+                    return Err(SourceError::InvalidPackage {
+                        reason: "DEB control archive member is duplicated or misplaced",
+                    });
                 }
                 found_control = true;
             }
             name if is_tar_member(name, "data") => {
-                if !found_control || found_data {
-                    return Err(SourceError::InvalidPackage);
+                if !found_control {
+                    return Err(SourceError::InvalidPackage {
+                        reason: "DEB control archive member is missing or unsupported",
+                    });
+                }
+                if found_data {
+                    return Err(SourceError::InvalidPackage {
+                        reason: "DEB data archive member is duplicated",
+                    });
                 }
                 found_data = true;
             }
@@ -101,7 +135,9 @@ fn validate_deb(path: &Path) -> Result<(), SourceError> {
         let next_member = member_end
             .checked_add(member_size % 2)
             .filter(|end| *end <= file_size)
-            .ok_or(SourceError::InvalidPackage)?;
+            .ok_or(SourceError::InvalidPackage {
+                reason: "DEB archive padding exceeds file size",
+            })?;
         if member_size % 2 == 1 {
             package
                 .seek(SeekFrom::Start(member_end))
@@ -109,9 +145,13 @@ fn validate_deb(path: &Path) -> Result<(), SourceError> {
             let mut padding = [0; 1];
             package
                 .read_exact(&mut padding)
-                .map_err(|_| SourceError::InvalidPackage)?;
+                .map_err(|_| SourceError::InvalidPackage {
+                    reason: "DEB archive padding is truncated",
+                })?;
             if padding != *b"\n" {
-                return Err(SourceError::InvalidPackage);
+                return Err(SourceError::InvalidPackage {
+                    reason: "DEB archive member padding is invalid",
+                });
             }
         }
         package
@@ -120,12 +160,25 @@ fn validate_deb(path: &Path) -> Result<(), SourceError> {
         member_count += 1;
     }
 
-    if package.stream_position().map_err(SourceError::from)? != file_size
-        || !found_debian_binary
-        || !found_control
-        || !found_data
-    {
-        return Err(SourceError::InvalidPackage);
+    if package.stream_position().map_err(SourceError::from)? != file_size {
+        return Err(SourceError::InvalidPackage {
+            reason: "DEB archive has trailing bytes",
+        });
+    }
+    if !found_debian_binary {
+        return Err(SourceError::InvalidPackage {
+            reason: "DEB debian-binary member is missing or invalid",
+        });
+    }
+    if !found_control {
+        return Err(SourceError::InvalidPackage {
+            reason: "DEB control archive member is missing or unsupported",
+        });
+    }
+    if !found_data {
+        return Err(SourceError::InvalidPackage {
+            reason: "DEB data archive member is missing or unsupported",
+        });
     }
     Ok(())
 }
@@ -137,23 +190,52 @@ fn is_tar_member(name: &str, member: &str) -> bool {
     matches!(compression, "gz" | "xz" | "bz2" | "lzma" | "zst" | "lz4")
 }
 
+fn rpm_version_matches(package_version: &str, discovered_version: &ReleaseVersion) -> bool {
+    let expected_version = discovered_version.to_string();
+    if package_version == expected_version {
+        return true;
+    }
+    let Some(build_id) = package_version
+        .strip_prefix(&expected_version)
+        .and_then(|suffix| suffix.strip_prefix('_'))
+    else {
+        return false;
+    };
+    !build_id.is_empty() && build_id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn validate_rpm(path: &Path, artifact: &DiscoveredArtifact) -> Result<(), SourceError> {
-    let metadata = PackageMetadata::open(path).map_err(|_| SourceError::InvalidPackage)?;
+    let metadata = PackageMetadata::open(path).map_err(|_| SourceError::InvalidPackage {
+        reason: "RPM metadata is malformed",
+    })?;
     let package_version = metadata
         .get_version()
-        .map_err(|_| SourceError::InvalidPackage)?;
+        .map_err(|_| SourceError::InvalidPackage {
+            reason: "RPM version metadata is unreadable",
+        })?;
     let package_architecture = metadata
         .get_arch()
-        .map_err(|_| SourceError::InvalidPackage)?;
+        .map_err(|_| SourceError::InvalidPackage {
+            reason: "RPM architecture metadata is unreadable",
+        })?;
     let expected_architecture = match artifact.key.architecture() {
         Architecture::X86_64 => "x86_64",
         Architecture::Arm64 => "aarch64",
-        Architecture::Loongarch64 => return Err(SourceError::InvalidPackage),
+        Architecture::Loongarch64 => {
+            return Err(SourceError::InvalidPackage {
+                reason: "RPM architecture is unsupported for this package",
+            });
+        }
     };
-    if package_version != artifact.declared_version.to_string()
+    if !rpm_version_matches(package_version, &artifact.declared_version)
         || package_architecture != expected_architecture
     {
-        return Err(SourceError::InvalidPackage);
+        let reason = if !rpm_version_matches(package_version, &artifact.declared_version) {
+            "RPM version does not match the discovered version"
+        } else {
+            "RPM architecture does not match the discovered architecture"
+        };
+        return Err(SourceError::InvalidPackage { reason });
     }
     Ok(())
 }
@@ -163,9 +245,23 @@ fn validate_appimage(path: &Path, architecture: Architecture) -> Result<(), Sour
     let mut header = [0; ELF_HEADER_SIZE];
     package
         .read_exact(&mut header)
-        .map_err(|_| SourceError::InvalidPackage)?;
-    if &header[..4] != b"\x7fELF" || header[4] != 2 || header[6] != 1 {
-        return Err(SourceError::InvalidPackage);
+        .map_err(|_| SourceError::InvalidPackage {
+            reason: "AppImage ELF header is truncated",
+        })?;
+    if &header[..4] != b"\x7fELF" {
+        return Err(SourceError::InvalidPackage {
+            reason: "AppImage does not start with an ELF header",
+        });
+    }
+    if header[4] != 2 {
+        return Err(SourceError::InvalidPackage {
+            reason: "AppImage ELF class is not 64-bit",
+        });
+    }
+    if header[6] != 1 {
+        return Err(SourceError::InvalidPackage {
+            reason: "AppImage ELF identification version is invalid",
+        });
     }
     let elf_header = match header[5] {
         1 => ElfHeader {
@@ -180,13 +276,19 @@ fn validate_appimage(path: &Path, architecture: Architecture) -> Result<(), Sour
             version: u32::from_be_bytes([header[20], header[21], header[22], header[23]]),
             size: u16::from_be_bytes([header[52], header[53]]),
         },
-        _ => return Err(SourceError::InvalidPackage),
+        _ => {
+            return Err(SourceError::InvalidPackage {
+                reason: "AppImage ELF byte order is invalid",
+            });
+        }
     };
     if !matches!(elf_header.file_type, 2 | 3)
         || elf_header.version != 1
         || elf_header.size != ELF_HEADER_SIZE as u16
     {
-        return Err(SourceError::InvalidPackage);
+        return Err(SourceError::InvalidPackage {
+            reason: "AppImage ELF type, version, or header size is invalid",
+        });
     }
     let expected_machine = match architecture {
         Architecture::X86_64 => 62,
@@ -194,7 +296,9 @@ fn validate_appimage(path: &Path, architecture: Architecture) -> Result<(), Sour
         Architecture::Loongarch64 => 258,
     };
     if elf_header.machine != expected_machine {
-        return Err(SourceError::InvalidPackage);
+        return Err(SourceError::InvalidPackage {
+            reason: "AppImage ELF machine does not match the discovered architecture",
+        });
     }
     Ok(())
 }
@@ -314,7 +418,7 @@ mod tests {
         let truncated = temporary_file(&archive);
         assert!(matches!(
             PackageValidator::validate(truncated.path(), &artifact),
-            Err(SourceError::InvalidPackage)
+            Err(SourceError::InvalidPackage { .. })
         ));
     }
 
@@ -328,7 +432,9 @@ mod tests {
         let invalid_compression = temporary_file(&archive);
         assert!(matches!(
             PackageValidator::validate(invalid_compression.path(), &artifact),
-            Err(SourceError::InvalidPackage)
+            Err(SourceError::InvalidPackage {
+                reason: "DEB control archive member is missing or unsupported"
+            })
         ));
 
         let mut archive = b"!<arch>\n".to_vec();
@@ -338,7 +444,7 @@ mod tests {
         let out_of_order = temporary_file(&archive);
         assert!(matches!(
             PackageValidator::validate(out_of_order.path(), &artifact),
-            Err(SourceError::InvalidPackage)
+            Err(SourceError::InvalidPackage { .. })
         ));
     }
 
@@ -361,7 +467,9 @@ mod tests {
         let wrong_architecture = temporary_file(&header);
         assert!(matches!(
             PackageValidator::validate(wrong_architecture.path(), &artifact),
-            Err(SourceError::InvalidPackage)
+            Err(SourceError::InvalidPackage {
+                reason: "AppImage ELF machine does not match the discovered architecture"
+            })
         ));
 
         header[18..20].copy_from_slice(&183_u16.to_le_bytes());
@@ -369,7 +477,7 @@ mod tests {
         let invalid_version = temporary_file(&header);
         assert!(matches!(
             PackageValidator::validate(invalid_version.path(), &artifact),
-            Err(SourceError::InvalidPackage)
+            Err(SourceError::InvalidPackage { .. })
         ));
 
         let too_short = temporary_file(b"\x7fELF");
@@ -382,26 +490,41 @@ mod tests {
         let invalid = temporary_file(b"not an rpm");
         assert!(matches!(
             PackageValidator::validate(invalid.path(), &artifact),
-            Err(SourceError::InvalidPackage)
+            Err(SourceError::InvalidPackage { .. })
         ));
     }
 
     #[test]
     fn rpm_metadata_must_match_the_discovered_version_and_architecture() {
         let artifact = discovered(PackageFormat::Rpm, Architecture::X86_64);
-        let valid = temporary_file(&rpm_package("3.2.36", "x86_64"));
+        let valid = temporary_file(&rpm_package("3.2.36_54395", "x86_64"));
         assert!(PackageValidator::validate(valid.path(), &artifact).is_ok());
 
-        let wrong_version = temporary_file(&rpm_package("3.2.35", "x86_64"));
+        let unadorned_version = temporary_file(&rpm_package("3.2.36", "x86_64"));
+        assert!(PackageValidator::validate(unadorned_version.path(), &artifact).is_ok());
+
+        let wrong_version = temporary_file(&rpm_package("3.2.35_54395", "x86_64"));
         assert!(matches!(
             PackageValidator::validate(wrong_version.path(), &artifact),
-            Err(SourceError::InvalidPackage)
+            Err(SourceError::InvalidPackage {
+                reason: "RPM version does not match the discovered version"
+            })
+        ));
+
+        let invalid_build_id = temporary_file(&rpm_package("3.2.36_rc", "x86_64"));
+        assert!(matches!(
+            PackageValidator::validate(invalid_build_id.path(), &artifact),
+            Err(SourceError::InvalidPackage {
+                reason: "RPM version does not match the discovered version"
+            })
         ));
 
         let wrong_architecture = temporary_file(&rpm_package("3.2.36", "aarch64"));
         assert!(matches!(
             PackageValidator::validate(wrong_architecture.path(), &artifact),
-            Err(SourceError::InvalidPackage)
+            Err(SourceError::InvalidPackage {
+                reason: "RPM architecture does not match the discovered architecture"
+            })
         ));
     }
 }
