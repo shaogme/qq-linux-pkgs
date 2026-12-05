@@ -1,0 +1,274 @@
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::id,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use hex::encode;
+use qq_release_core::{
+    ProgressEvent, ProgressEventKind, ProgressHandle, ProgressOperation, ProgressReporter,
+    ReleaseStore, ReleaseVersion,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_bytes, header, method, path, query_param},
+};
+
+use crate::GitHubReleaseStore;
+
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct RecordingReporter(Mutex<Vec<ProgressEvent>>);
+
+impl ProgressReporter for RecordingReporter {
+    fn report(&self, event: ProgressEvent) {
+        self.0.lock().expect("progress events lock").push(event);
+    }
+}
+
+async fn store(server: &MockServer) -> GitHubReleaseStore {
+    GitHubReleaseStore::for_test(
+        "owner".to_owned(),
+        "repo".to_owned(),
+        "secret-token".to_owned(),
+        server.uri(),
+    )
+    .expect("test store is valid")
+}
+
+fn api_release(assets: Vec<Value>) -> Value {
+    json!({
+        "id": 7,
+        "tag_name": "qq-v3.2.36",
+        "draft": true,
+        "assets": assets,
+    })
+}
+
+fn api_asset(name: &str, id: u64, bytes: &[u8]) -> Value {
+    let digest = encode(Sha256::digest(bytes));
+    json!({
+        "id": id,
+        "name": name,
+        "size": bytes.len(),
+        "browser_download_url": format!(
+            "https://github.com/owner/repo/releases/download/qq-v3.2.36/{name}"
+        ),
+        "digest": format!("sha256:{digest}"),
+    })
+}
+
+fn temp_path() -> PathBuf {
+    env::temp_dir().join(format!(
+        "qq-release-github-progress-{}-{}",
+        id(),
+        NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+#[tokio::test]
+async fn get_retry_reports_the_failed_attempt_and_safe_operation() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(api_release(Vec::new())))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
+    store(&server)
+        .await
+        .inspect(
+            &ReleaseVersion::parse("3.2.36").expect("valid version"),
+            &reporter,
+        )
+        .await
+        .expect("temporary GET failure is retried")
+        .expect("release exists");
+
+    let events = capture.0.lock().expect("progress events lock");
+    let retries = events
+        .iter()
+        .filter(|event| event.kind == ProgressEventKind::RetryBackoffStarted)
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(
+        retries[0].operation,
+        Some(ProgressOperation::GitHubReleaseRead)
+    );
+    assert_eq!(retries[0].attempt, Some(1));
+    assert_eq!(retries[0].request_attempt, Some(1));
+    assert_eq!(retries[0].next_attempt, Some(2));
+    assert_eq!(retries[0].max_attempts, Some(3));
+    assert_eq!(retries[0].retry_delay_ms, Some(250));
+    assert_eq!(retries[0].http_status, Some(503));
+}
+
+#[tokio::test]
+async fn short_upload_reports_api_and_remote_verification_without_chunk_events() {
+    let server = MockServer::start().await;
+    let bytes = b"QQ package bytes";
+    let expected_digest = encode(Sha256::digest(bytes));
+    let name = "sample.deb";
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(api_release(Vec::new())))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .and(header("authorization", "Bearer secret-token"))
+        .and(header("content-type", "application/octet-stream"))
+        .and(body_bytes(bytes))
+        .respond_with(ResponseTemplate::new(201).set_body_json(api_asset(name, 19, bytes)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/assets/19"))
+        .and(header("authorization", "Bearer secret-token"))
+        .and(header("accept", "application/octet-stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let source = temp_path();
+    fs::write(&source, bytes).expect("source file can be written");
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
+    let result = store(&server)
+        .await
+        .upload_asset("qq-v3.2.36", name, &source, &reporter)
+        .await
+        .expect("asset is uploaded and verified");
+    fs::remove_file(source).expect("source file can be removed");
+
+    assert_eq!(result.name(), name);
+    assert_eq!(result.size(), bytes.len() as u64);
+    assert_eq!(result.sha256(), Some(expected_digest.as_str()));
+    let events = capture.0.lock().expect("progress events lock");
+    let kinds = events.iter().map(|event| event.kind).collect::<Vec<_>>();
+    let api_accepted = kinds
+        .iter()
+        .position(|kind| *kind == ProgressEventKind::AssetApiAccepted)
+        .expect("API accepted event");
+    let stream_verified = kinds
+        .iter()
+        .position(|kind| *kind == ProgressEventKind::AssetStreamCompleted)
+        .expect("remote stream completion event");
+    let verified = kinds
+        .iter()
+        .position(|kind| *kind == ProgressEventKind::AssetVerified)
+        .expect("verified asset event");
+    assert!(api_accepted < stream_verified && stream_verified < verified);
+    assert!(!kinds.contains(&ProgressEventKind::AssetUploadProgress));
+    assert!(!kinds.contains(&ProgressEventKind::AssetStreamProgress));
+}
+
+#[tokio::test]
+async fn large_upload_and_remote_read_report_threshold_progress() {
+    let server = MockServer::start().await;
+    let bytes = vec![b'x'; 16 * 1024 * 1024];
+    let expected_digest = encode(Sha256::digest(&bytes));
+    let name = "large.bin";
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(api_release(Vec::new())))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .and(query_param("name", name))
+        .respond_with(ResponseTemplate::new(201).set_body_json(api_asset(name, 19, &bytes)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/assets/19"))
+        .and(header("accept", "application/octet-stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let source = temp_path();
+    fs::write(&source, &bytes).expect("source file can be written");
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
+    let result = store(&server)
+        .await
+        .upload_asset("qq-v3.2.36", name, &source, &reporter)
+        .await
+        .expect("large asset is uploaded and verified");
+    fs::remove_file(source).expect("source file can be removed");
+
+    assert_eq!(result.sha256(), Some(expected_digest.as_str()));
+    let events = capture.0.lock().expect("progress events lock");
+    let upload_progress = events
+        .iter()
+        .filter(|event| event.kind == ProgressEventKind::AssetUploadProgress)
+        .collect::<Vec<_>>();
+    let read_progress = events
+        .iter()
+        .filter(|event| event.kind == ProgressEventKind::AssetStreamProgress)
+        .collect::<Vec<_>>();
+    assert!(upload_progress.len() >= 9);
+    assert!(read_progress.len() >= 9);
+    assert!(upload_progress.iter().all(|event| {
+        event.operation == Some(ProgressOperation::AssetUpload)
+            && event.expected_bytes == Some(bytes.len() as u64)
+            && event
+                .bytes_transferred
+                .is_some_and(|count| count <= bytes.len() as u64)
+    }));
+    assert!(read_progress.iter().all(|event| {
+        event.operation == Some(ProgressOperation::GitHubAssetRead)
+            && event.expected_bytes == Some(bytes.len() as u64)
+            && event
+                .bytes_transferred
+                .is_some_and(|count| count <= bytes.len() as u64)
+    }));
+    let verified = events
+        .iter()
+        .position(|event| event.kind == ProgressEventKind::AssetVerified)
+        .expect("verified event follows remote content check");
+    let read_completed = events
+        .iter()
+        .position(|event| event.kind == ProgressEventKind::AssetStreamCompleted)
+        .expect("remote stream completion event");
+    assert!(read_completed < verified);
+    assert_eq!(result.size(), bytes.len() as u64);
+}

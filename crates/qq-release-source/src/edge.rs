@@ -8,14 +8,17 @@ use getrandom::fill;
 use hex::encode;
 use qq_release_core::{
     PC_CONFIG_HOST, PROBE_PROFILE_MAX_ALTERNATE_HOSTS, PROBE_PROFILE_ROUTE_HOST_SEEDS,
-    ProbeAddressFamily, ProbeBatch, ProbeDiagnostic, ProbeDnsView, ProbeFailure, ProbeObservation,
-    ProbeRoute, ProbeRouteInput, ProbeScope, ProbeStopReason,
+    ProbeAddressFamily, ProbeBatch, ProbeDiagnostic, ProbeDnsView, ProbeErrorKind, ProbeFailure,
+    ProbeObservation, ProbeRoute, ProbeRouteInput, ProbeScope, ProbeStopReason,
+    ProgressEventFactory, ProgressEventKind, ProgressFailureKind, ProgressHandle,
+    ProgressOperation, ProgressPhase,
 };
 use reqwest::Url;
 use tokio::{
+    pin, select,
     sync::mpsc,
     task::JoinSet,
-    time::{Instant, timeout_at},
+    time::{Instant, MissedTickBehavior, interval_at, sleep_until},
 };
 
 use crate::{
@@ -81,6 +84,7 @@ impl EdgeConfigDiscovery {
         &self,
         configured_hosts: &[String],
         address_family: ProbeAddressFamily,
+        reporter: &ProgressHandle,
     ) -> Result<ProbeBatch, SourceError> {
         let hostname = if self.allow_non_global_addresses {
             "pcconfig.test".to_owned()
@@ -101,12 +105,20 @@ impl EdgeConfigDiscovery {
                 address_family,
                 deadline,
                 allow_non_global_addresses: self.allow_non_global_addresses,
+                reporter,
             })
             .await
             .map_err(|_| SourceError::InvalidProbeConfiguration)?;
         let evidence = ProbeRunEvidence::from_discovery(discovery);
         let dns_batch = evidence.batch(Vec::new(), None);
         if !dns_batch.dns_is_complete() {
+            let mut skipped =
+                ProgressEventFactory::event(ProgressEventKind::MatrixSkippedDnsIncomplete);
+            skipped.phase = Some(ProgressPhase::Probe);
+            skipped.complete = Some(false);
+            skipped.failure_count = Some(dns_batch.failures().len() as u64);
+            skipped.stop_reason = dns_batch.stop_reason();
+            reporter.report(skipped);
             return Ok(dns_batch);
         }
         let unique_ips = evidence
@@ -120,21 +132,61 @@ impl EdgeConfigDiscovery {
             .map(|route| route.addresses().len())
             .sum::<usize>();
         if unique_ips.len() > MAX_ROUTE_IPS {
+            let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
+            summary.operation = Some(ProgressOperation::HttpProbe);
+            summary.complete = Some(false);
+            summary.completed_connection_routes = Some(0);
+            summary.total_connection_routes = Some(connection_count as u64);
+            summary.observation_count = Some(0);
+            summary.failure_count = Some(evidence.failures.len() as u64);
+            summary.stop_reason = Some(ProbeStopReason::IpBudget);
+            reporter.report(summary);
             return Ok(evidence.batch(Vec::new(), Some(ProbeStopReason::IpBudget)));
         }
         if connection_count > MAX_CONNECTION_ROUTES {
+            let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
+            summary.operation = Some(ProgressOperation::HttpProbe);
+            summary.complete = Some(false);
+            summary.completed_connection_routes = Some(0);
+            summary.total_connection_routes = Some(connection_count as u64);
+            summary.observation_count = Some(0);
+            summary.failure_count = Some(evidence.failures.len() as u64);
+            summary.stop_reason = Some(ProbeStopReason::ConnectionRouteBudget);
+            reporter.report(summary);
             return Ok(evidence.batch(Vec::new(), Some(ProbeStopReason::ConnectionRouteBudget)));
         }
         if connection_count.saturating_mul(9) > MAX_LOGICAL_REQUESTS {
+            let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
+            summary.operation = Some(ProgressOperation::HttpProbe);
+            summary.complete = Some(false);
+            summary.completed_connection_routes = Some(0);
+            summary.total_connection_routes = Some(connection_count as u64);
+            summary.observation_count = Some(0);
+            summary.failure_count = Some(evidence.failures.len() as u64);
+            summary.stop_reason = Some(ProbeStopReason::LogicalRequestBudget);
+            reporter.report(summary);
             return Ok(evidence.batch(Vec::new(), Some(ProbeStopReason::LogicalRequestBudget)));
         }
         let connections = match Self::connection_routes(&evidence.routes) {
             Ok(connections) => connections,
             Err(()) => {
+                let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
+                summary.operation = Some(ProgressOperation::HttpProbe);
+                summary.complete = Some(false);
+                summary.completed_connection_routes = Some(0);
+                summary.total_connection_routes = Some(connection_count as u64);
+                summary.observation_count = Some(0);
+                summary.failure_count = Some(evidence.failures.len() as u64);
+                summary.stop_reason = Some(ProbeStopReason::RandomGeneration);
+                reporter.report(summary);
                 return Ok(evidence.batch(Vec::new(), Some(ProbeStopReason::RandomGeneration)));
             }
         };
         let budget = ProbeResourceBudget::new();
+        let mut matrix_started = ProgressEventFactory::event(ProgressEventKind::MatrixStarted);
+        matrix_started.operation = Some(ProgressOperation::HttpProbe);
+        matrix_started.total_connection_routes = Some(connection_count as u64);
+        reporter.report(matrix_started);
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         let mut tasks = JoinSet::new();
         for connection in connections {
@@ -142,6 +194,7 @@ impl EdgeConfigDiscovery {
             let finished_sender = event_sender.clone();
             let resource_budget = budget.clone();
             let endpoint = self.pc_config_url.clone();
+            let route_reporter = reporter.clone();
             tasks.spawn(async move {
                 ProbeMatrix::run(ProbeRunOptions {
                     endpoint,
@@ -151,6 +204,7 @@ impl EdgeConfigDiscovery {
                     budget: resource_budget,
                     events: event_sender,
                     deadline,
+                    reporter: route_reporter,
                 })
                 .await;
                 let _ = finished_sender.send(ProbeEvent::RouteFinished);
@@ -162,16 +216,54 @@ impl EdgeConfigDiscovery {
         let mut failures = evidence.failures.clone();
         let mut stop_reason = evidence.stop_reason;
         let mut completed_routes = 0;
+        let mut next_route_threshold = (connection_count as u64).div_ceil(4).max(1);
+        let mut ticker = interval_at(
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let deadline_timer = sleep_until(deadline);
+        pin!(deadline_timer);
         while completed_routes < connection_count {
-            match timeout_at(deadline, event_receiver.recv()).await {
-                Ok(Some(ProbeEvent::Observation(observation))) => observations.push(*observation),
-                Ok(Some(ProbeEvent::Failure(failure))) => failures.push(failure),
-                Ok(Some(ProbeEvent::RouteFinished)) => completed_routes += 1,
-                Ok(None) => break,
-                Err(_) => {
+            let incoming = select! {
+                event = event_receiver.recv() => Some(event),
+                _ = ticker.tick() => {
+                    Self::report_matrix_progress(
+                        reporter,
+                        completed_routes,
+                        connection_count,
+                        observations.len(),
+                        failures.len(),
+                    );
+                    continue;
+                }
+                _ = &mut deadline_timer => {
                     stop_reason = Some(ProbeStopReason::Deadline);
                     break;
                 }
+            };
+            match incoming {
+                Some(Some(ProbeEvent::Observation(observation))) => observations.push(*observation),
+                Some(Some(ProbeEvent::Failure(failure))) => {
+                    Self::report_route_failure(reporter, &failure);
+                    failures.push(failure);
+                }
+                Some(Some(ProbeEvent::RouteFinished)) => {
+                    completed_routes += 1;
+                    if completed_routes as u64 >= next_route_threshold {
+                        Self::report_matrix_progress(
+                            reporter,
+                            completed_routes,
+                            connection_count,
+                            observations.len(),
+                            failures.len(),
+                        );
+                        next_route_threshold = next_route_threshold
+                            .saturating_add((connection_count as u64).div_ceil(4).max(1));
+                    }
+                }
+                Some(None) => break,
+                None => unreachable!(),
             }
             if let Some(reason) = budget.stop_reason().await {
                 stop_reason = Some(reason);
@@ -185,15 +277,59 @@ impl EdgeConfigDiscovery {
         while let Ok(event) = event_receiver.try_recv() {
             match event {
                 ProbeEvent::Observation(observation) => observations.push(*observation),
-                ProbeEvent::Failure(failure) => failures.push(failure),
-                ProbeEvent::RouteFinished => {}
+                ProbeEvent::Failure(failure) => {
+                    Self::report_route_failure(reporter, &failure);
+                    failures.push(failure);
+                }
+                ProbeEvent::RouteFinished => completed_routes += 1,
             }
         }
         if stop_reason.is_none() {
             stop_reason = budget.stop_reason().await;
         }
+        let mut matrix_summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
+        matrix_summary.operation = Some(ProgressOperation::HttpProbe);
+        matrix_summary.complete = Some(
+            completed_routes == connection_count && stop_reason.is_none() && failures.is_empty(),
+        );
+        matrix_summary.completed_connection_routes = Some(completed_routes as u64);
+        matrix_summary.total_connection_routes = Some(connection_count as u64);
+        matrix_summary.observation_count = Some(observations.len() as u64);
+        matrix_summary.failure_count = Some(failures.len() as u64);
+        matrix_summary.stop_reason = stop_reason;
+        reporter.report(matrix_summary);
         observations.sort_by(|left, right| left.observation_id().cmp(right.observation_id()));
         Ok(evidence.batch_with_failures(observations, failures, stop_reason))
+    }
+
+    fn report_matrix_progress(
+        reporter: &ProgressHandle,
+        completed_routes: usize,
+        total_routes: usize,
+        observations: usize,
+        failures: usize,
+    ) {
+        let mut progress = ProgressEventFactory::event(ProgressEventKind::MatrixProgress);
+        progress.operation = Some(ProgressOperation::HttpProbe);
+        progress.completed_connection_routes = Some(completed_routes as u64);
+        progress.total_connection_routes = Some(total_routes as u64);
+        progress.observation_count = Some(observations as u64);
+        progress.failure_count = Some(failures as u64);
+        reporter.report(progress);
+    }
+
+    fn report_route_failure(reporter: &ProgressHandle, failure: &ProbeFailure) {
+        let mut event = ProgressEventFactory::event(ProgressEventKind::MatrixRouteFailed);
+        event.operation = Some(ProgressOperation::HttpProbe);
+        event.route_sequence = failure.matrix_sequence();
+        event.attempt = Some(u32::from(failure.attempts()));
+        event.http_status = failure.final_status();
+        event.failure_kind = Some(match failure.error_kind() {
+            ProbeErrorKind::HttpStatus => ProgressFailureKind::RemoteState,
+            ProbeErrorKind::RequestFailed => ProgressFailureKind::Network,
+            _ => ProgressFailureKind::Validation,
+        });
+        reporter.report(event);
     }
 
     pub(super) fn validate_configured_hosts(

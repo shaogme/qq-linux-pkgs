@@ -4,7 +4,13 @@ use std::{
 };
 
 use idna::domain_to_ascii_strict;
-use qq_release_core::{ProbeAddressFamily, ProbeDnsSourceLink, ProbeDnsView, ProbeRouteSource};
+use qq_release_core::{
+    PROBE_PROFILE_ID, PROBE_PROFILE_MAX_ALTERNATE_HOSTS, PROBE_PROFILE_ROUTE_HOST_SEEDS,
+    PROBE_PROFILE_VERSION, ProbeAddressFamily, ProbeDnsQueryKey, ProbeDnsSourceLink, ProbeDnsView,
+    ProbeProviderProfile, ProbeRouteInput, ProbeRouteSource, ProbeScope, ProbeStopReason,
+};
+
+use super::{DohError, DohResolution, provider::DohProvider};
 
 const MAX_CNAME_HOPS: usize = 16;
 
@@ -16,7 +22,96 @@ pub(super) struct CnameChain {
 
 pub(super) struct DohRoutes;
 
+pub(super) struct DohFailedDiscovery {
+    pub(super) address_family: ProbeAddressFamily,
+    pub(super) official_host: String,
+    pub(super) inputs: Vec<ProbeRouteInput>,
+    pub(super) candidates: Vec<String>,
+    pub(super) stop_reason: Option<ProbeStopReason>,
+}
+
 impl DohRoutes {
+    pub(super) fn validate_inputs(
+        raw_values: &[String],
+        official_host: &str,
+    ) -> Result<Vec<ProbeRouteInput>, DohError> {
+        let mut first_index = BTreeMap::new();
+        let inputs = raw_values
+            .iter()
+            .enumerate()
+            .map(|(index, raw_value)| {
+                let canonical_name = Self::canonical_hostname(raw_value).ok_or(DohError)?;
+                let duplicate_of = first_index.get(&canonical_name).copied();
+                first_index.entry(canonical_name.clone()).or_insert(index);
+                Ok(ProbeRouteInput {
+                    raw_value: raw_value.clone(),
+                    canonical_name,
+                    duplicate_of,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut alternate_hosts = first_index
+            .keys()
+            .filter(|hostname| hostname.as_str() != official_host)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        alternate_hosts.extend(PROBE_PROFILE_ROUTE_HOST_SEEDS.map(str::to_owned));
+        if alternate_hosts.len() > PROBE_PROFILE_MAX_ALTERNATE_HOSTS {
+            return Err(DohError);
+        }
+        Ok(inputs)
+    }
+
+    pub(super) fn scope(
+        address_family: ProbeAddressFamily,
+        official_host: &str,
+        route_host_input_count: usize,
+        candidates: &BTreeSet<String>,
+    ) -> ProbeScope {
+        let mut expected_queries = Vec::new();
+        for provider in DohProvider::defaults() {
+            for query_name in candidates {
+                for query in provider.query_plan(address_family) {
+                    expected_queries.push(ProbeDnsQueryKey {
+                        provider: provider.provider(),
+                        query_name: query_name.clone(),
+                        record_type: query.record_type(),
+                    });
+                }
+            }
+        }
+        ProbeScope {
+            provider_profile: ProbeProviderProfile {
+                id: PROBE_PROFILE_ID.to_owned(),
+                version: PROBE_PROFILE_VERSION,
+            },
+            address_family,
+            budget_version: 1,
+            official_host: official_host.to_owned(),
+            route_host_input_count,
+            candidate_hosts: candidates.iter().cloned().collect(),
+            expected_queries,
+        }
+    }
+
+    pub(super) fn failed_discovery(data: DohFailedDiscovery) -> DohResolution {
+        let candidates = data.candidates.into_iter().collect::<BTreeSet<_>>();
+        DohResolution {
+            scope: Self::scope(
+                data.address_family,
+                &data.official_host,
+                data.inputs.len(),
+                &candidates,
+            ),
+            inputs: data.inputs,
+            views: Vec::new(),
+            routes: Vec::new(),
+            failures: Vec::new(),
+            diagnostics: Vec::new(),
+            stop_reason: data.stop_reason,
+        }
+    }
+
     pub(super) fn cname_chain(root: &str, view: &ProbeDnsView) -> Option<CnameChain> {
         let mut aliases = BTreeMap::new();
         let mut edges = BTreeSet::<(String, String)>::new();

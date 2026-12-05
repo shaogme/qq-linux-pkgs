@@ -13,11 +13,11 @@ use std::{
 
 use hex::encode;
 use qq_release_core::{
-    PROBE_PROFILE_ID, PROBE_PROFILE_MAX_ALTERNATE_HOSTS, PROBE_PROFILE_MAX_CANDIDATE_HOSTS,
-    PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_PROFILE_VERSION, ProbeAddressFamily, ProbeDiagnostic,
-    ProbeDiagnosticSeverity, ProbeDnsAttempt, ProbeDnsQueryKey, ProbeDnsResult, ProbeDnsView,
-    ProbeFailure, ProbeProviderProfile, ProbeRecordType, ProbeRoute, ProbeRouteInput,
-    ProbeRouteSource, ProbeScope, ProbeStopReason,
+    PROBE_PROFILE_MAX_CANDIDATE_HOSTS, PROBE_PROFILE_ROUTE_HOST_SEEDS, ProbeAddressFamily,
+    ProbeDiagnostic, ProbeDiagnosticSeverity, ProbeDnsAttempt, ProbeDnsQueryKey, ProbeDnsResult,
+    ProbeDnsView, ProbeFailure, ProbeRecordType, ProbeRoute, ProbeRouteInput, ProbeRouteSource,
+    ProbeScope, ProbeStopReason, ProgressEventFactory, ProgressEventKind, ProgressFailureKind,
+    ProgressHandle, ProgressOperation,
 };
 use reqwest::{
     Client, Error as RequestError, Response, StatusCode, Url,
@@ -26,15 +26,16 @@ use reqwest::{
 };
 use sha2::{Digest, Sha256};
 use tokio::{
+    pin, select,
     sync::{Mutex, OnceCell, Semaphore},
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, MissedTickBehavior, interval_at, sleep, timeout_at},
 };
 
 use self::{
     budget::DohBudget,
     evidence::DohEvidence,
     provider::DohProvider,
-    routes::DohRoutes,
+    routes::{DohFailedDiscovery, DohRoutes},
     wire::{DnsWire, WireError, WireMessage},
 };
 
@@ -77,14 +78,7 @@ pub(super) struct DohDiscoveryOptions<'a> {
     pub(super) address_family: ProbeAddressFamily,
     pub(super) deadline: Instant,
     pub(super) allow_non_global_addresses: bool,
-}
-
-struct DohFailedDiscovery {
-    address_family: ProbeAddressFamily,
-    official_host: String,
-    inputs: Vec<ProbeRouteInput>,
-    candidates: Vec<String>,
-    stop_reason: Option<ProbeStopReason>,
+    pub(super) reporter: &'a ProgressHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +107,14 @@ struct DohQueryContext<'a> {
     hostname: &'a str,
     record_type: ProbeRecordType,
     deadline: Instant,
+}
+
+struct DohQueryRequest<'a> {
+    provider: &'a ProviderClient,
+    hostname: &'a str,
+    record_type: ProbeRecordType,
+    deadline: Instant,
+    reporter: &'a ProgressHandle,
 }
 
 #[derive(Clone)]
@@ -211,12 +213,22 @@ impl DohResolver {
         options: DohDiscoveryOptions<'_>,
     ) -> Result<DohResolution, DohError> {
         let official_host = DohRoutes::canonical_hostname(options.official_host).ok_or(DohError)?;
-        let inputs = Self::validate_inputs(options.raw_route_hosts, &official_host)?;
+        let inputs = DohRoutes::validate_inputs(options.raw_route_hosts, &official_host)?;
         let mut candidates = BTreeSet::from([official_host.clone()]);
         candidates.extend(PROBE_PROFILE_ROUTE_HOST_SEEDS.map(str::to_owned));
         candidates.extend(inputs.iter().map(|input| input.canonical_name.clone()));
         if candidates.len() > PROBE_PROFILE_MAX_CANDIDATE_HOSTS {
-            return Ok(Self::failed_discovery(DohFailedDiscovery {
+            let mut summary = ProgressEventFactory::event(ProgressEventKind::DnsSummary);
+            summary.operation = Some(ProgressOperation::DnsQuery);
+            summary.complete = Some(false);
+            summary.completed = Some(0);
+            summary.known_candidates = Some(candidates.len() as u64);
+            summary.view_count = Some(0);
+            summary.failure_count = Some(0);
+            summary.diagnostic_count = Some(0);
+            summary.stop_reason = Some(ProbeStopReason::RouteBudget);
+            options.reporter.report(summary);
+            return Ok(DohRoutes::failed_discovery(DohFailedDiscovery {
                 address_family: options.address_family,
                 official_host,
                 inputs,
@@ -231,6 +243,12 @@ impl DohResolver {
         let mut diagnostics = Vec::new();
         let mut route_sources = BTreeMap::<String, BTreeMap<IpAddr, Vec<ProbeRouteSource>>>::new();
         let mut stop_reason = None;
+        let mut completed_candidates = 0_u64;
+        let mut ticker = interval_at(
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         while let Some(hostname) = candidates
             .iter()
@@ -241,9 +259,29 @@ impl DohResolver {
             for provider in &self.providers {
                 for query_spec in provider.profile.query_plan(options.address_family) {
                     let record_type = query_spec.record_type();
-                    let view = self
-                        .query(provider, &hostname, record_type, options.deadline)
-                        .await;
+                    let query = self.query(DohQueryRequest {
+                        provider,
+                        hostname: &hostname,
+                        record_type,
+                        deadline: options.deadline,
+                        reporter: options.reporter,
+                    });
+                    pin!(query);
+                    let view = loop {
+                        select! {
+                            view = &mut query => break view,
+                            _ = ticker.tick() => {
+                                let mut progress = ProgressEventFactory::event(ProgressEventKind::DnsProgress);
+                                progress.operation = Some(ProgressOperation::DnsQuery);
+                                progress.completed = Some(completed_candidates);
+                                progress.known_candidates = Some(candidates.len() as u64);
+                                progress.view_count = Some(views.len() as u64);
+                                progress.failure_count = Some(failures.len() as u64);
+                                progress.diagnostic_count = Some(diagnostics.len() as u64);
+                                options.reporter.report(progress);
+                            }
+                        }
+                    };
                     let view_failed = view.result == ProbeDnsResult::Failed;
                     if view_failed {
                         if query_spec.required() {
@@ -341,6 +379,17 @@ impl DohResolver {
             if candidates.len() > PROBE_PROFILE_MAX_CANDIDATE_HOSTS || stop_reason.is_some() {
                 break;
             }
+            completed_candidates += 1;
+            if completed_candidates.is_multiple_of(4) {
+                let mut progress = ProgressEventFactory::event(ProgressEventKind::DnsProgress);
+                progress.operation = Some(ProgressOperation::DnsQuery);
+                progress.completed = Some(completed_candidates);
+                progress.known_candidates = Some(candidates.len() as u64);
+                progress.view_count = Some(views.len() as u64);
+                progress.failure_count = Some(failures.len() as u64);
+                progress.diagnostic_count = Some(diagnostics.len() as u64);
+                options.reporter.report(progress);
+            }
         }
 
         let routes = route_sources
@@ -373,12 +422,23 @@ impl DohResolver {
                 .then_with(|| left.query_name.cmp(&right.query_name))
                 .then_with(|| left.record_type.cmp(&right.record_type))
         });
-        let scope = Self::scope(
+        let scope = DohRoutes::scope(
             options.address_family,
             &official_host,
             options.raw_route_hosts.len(),
             &candidates,
         );
+        let complete = stop_reason.is_none() && failures.is_empty();
+        let mut summary = ProgressEventFactory::event(ProgressEventKind::DnsSummary);
+        summary.operation = Some(ProgressOperation::DnsQuery);
+        summary.complete = Some(complete);
+        summary.completed = Some(completed_candidates);
+        summary.known_candidates = Some(candidates.len() as u64);
+        summary.view_count = Some(views.len() as u64);
+        summary.failure_count = Some(failures.len() as u64);
+        summary.diagnostic_count = Some(diagnostics.len() as u64);
+        summary.stop_reason = stop_reason;
+        options.reporter.report(summary);
         Ok(DohResolution {
             scope,
             inputs,
@@ -390,13 +450,14 @@ impl DohResolver {
         })
     }
 
-    async fn query(
-        &self,
-        provider: &ProviderClient,
-        hostname: &str,
-        record_type: ProbeRecordType,
-        deadline: Instant,
-    ) -> ProbeDnsView {
+    async fn query(&self, request: DohQueryRequest<'_>) -> ProbeDnsView {
+        let DohQueryRequest {
+            provider,
+            hostname,
+            record_type,
+            deadline,
+            reporter,
+        } = request;
         let key = ProbeDnsQueryKey {
             provider: provider.profile.provider(),
             query_name: hostname.to_owned(),
@@ -410,18 +471,27 @@ impl DohResolver {
                     .or_insert_with(|| Arc::new(OnceCell::new())),
             )
         };
-        cell.get_or_init(|| self.query_uncached(provider, hostname, record_type, deadline))
-            .await
-            .clone()
+        cell.get_or_init(|| {
+            self.query_uncached(DohQueryRequest {
+                provider,
+                hostname,
+                record_type,
+                deadline,
+                reporter,
+            })
+        })
+        .await
+        .clone()
     }
 
-    async fn query_uncached(
-        &self,
-        provider: &ProviderClient,
-        hostname: &str,
-        record_type: ProbeRecordType,
-        deadline: Instant,
-    ) -> ProbeDnsView {
+    async fn query_uncached(&self, request: DohQueryRequest<'_>) -> ProbeDnsView {
+        let DohQueryRequest {
+            provider,
+            hostname,
+            record_type,
+            deadline,
+            reporter,
+        } = request;
         let provider_id = provider.profile.provider();
         let mut view = DohEvidence::empty_view(provider.profile, hostname, record_type);
         if !self
@@ -518,6 +588,21 @@ impl DohResolver {
                 break;
             }
             let delay = DOH_RETRY_DELAY * 2_u32.pow(u32::from(attempt_number - 1));
+            let mut retry = ProgressEventFactory::event(ProgressEventKind::RetryBackoffStarted);
+            retry.provider = Some(provider_id);
+            retry.record_type = Some(record_type);
+            retry.operation = Some(ProgressOperation::DnsQuery);
+            retry.attempt = Some(u32::from(attempt_number));
+            retry.next_attempt = Some(u32::from(attempt_number) + 1);
+            retry.max_attempts = Some(u32::from(MAX_DOH_ATTEMPTS));
+            retry.retry_delay_ms = Some(delay.as_millis() as u64);
+            retry.http_status = attempts.last().and_then(|attempt| attempt.http_status);
+            retry.failure_kind = Some(if retry.http_status.is_some() {
+                ProgressFailureKind::RemoteState
+            } else {
+                ProgressFailureKind::Network
+            });
+            reporter.report(retry);
             if timeout_at(deadline, sleep(delay)).await.is_err() {
                 view.error_kind = Some("deadline".to_owned());
                 break;
@@ -687,87 +772,6 @@ impl DohResolver {
                     };
                 }
             }
-        }
-    }
-
-    fn validate_inputs(
-        raw_values: &[String],
-        official_host: &str,
-    ) -> Result<Vec<ProbeRouteInput>, DohError> {
-        let mut first_index = BTreeMap::new();
-        let inputs = raw_values
-            .iter()
-            .enumerate()
-            .map(|(index, raw_value)| {
-                let canonical_name = Self::canonical_hostname(raw_value).ok_or(DohError)?;
-                let duplicate_of = first_index.get(&canonical_name).copied();
-                first_index.entry(canonical_name.clone()).or_insert(index);
-                Ok(ProbeRouteInput {
-                    raw_value: raw_value.clone(),
-                    canonical_name,
-                    duplicate_of,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut alternate_hosts = first_index
-            .keys()
-            .filter(|hostname| hostname.as_str() != official_host)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        alternate_hosts.extend(PROBE_PROFILE_ROUTE_HOST_SEEDS.map(str::to_owned));
-        if alternate_hosts.len() > PROBE_PROFILE_MAX_ALTERNATE_HOSTS {
-            return Err(DohError);
-        }
-        Ok(inputs)
-    }
-
-    fn scope(
-        address_family: ProbeAddressFamily,
-        official_host: &str,
-        route_host_input_count: usize,
-        candidates: &BTreeSet<String>,
-    ) -> ProbeScope {
-        let mut expected_queries = Vec::new();
-        for provider in DohProvider::defaults() {
-            for query_name in candidates {
-                for query in provider.query_plan(address_family) {
-                    expected_queries.push(ProbeDnsQueryKey {
-                        provider: provider.provider(),
-                        query_name: query_name.clone(),
-                        record_type: query.record_type(),
-                    });
-                }
-            }
-        }
-        ProbeScope {
-            provider_profile: ProbeProviderProfile {
-                id: PROBE_PROFILE_ID.to_owned(),
-                version: PROBE_PROFILE_VERSION,
-            },
-            address_family,
-            budget_version: 1,
-            official_host: official_host.to_owned(),
-            route_host_input_count,
-            candidate_hosts: candidates.iter().cloned().collect(),
-            expected_queries,
-        }
-    }
-
-    fn failed_discovery(data: DohFailedDiscovery) -> DohResolution {
-        let candidates = data.candidates.into_iter().collect::<BTreeSet<_>>();
-        DohResolution {
-            scope: Self::scope(
-                data.address_family,
-                &data.official_host,
-                data.inputs.len(),
-                &candidates,
-            ),
-            inputs: data.inputs,
-            views: Vec::new(),
-            routes: Vec::new(),
-            failures: Vec::new(),
-            diagnostics: Vec::new(),
-            stop_reason: data.stop_reason,
         }
     }
 

@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use thiserror::Error;
 
-use qq_release_core::ReleaseVersion;
+use qq_release_core::{ProgressFailureKind, ReleaseVersion};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationOutcome {
@@ -34,6 +34,7 @@ struct AppProgress {
 pub struct AppError {
     stage: &'static str,
     summary: String,
+    failure_kind: Option<ProgressFailureKind>,
     progress: Box<AppProgress>,
 }
 
@@ -68,6 +69,7 @@ impl AppError {
         Self {
             stage,
             summary,
+            failure_kind: None,
             progress: Box::new(AppProgress {
                 observed_versions: Vec::new(),
                 published_versions: Vec::new(),
@@ -76,10 +78,17 @@ impl AppError {
         }
     }
 
+    pub(crate) fn network_failure(stage: &'static str, error: impl Display) -> Self {
+        let mut failure = Self::failure(stage, error);
+        failure.failure_kind = Some(ProgressFailureKind::Network);
+        failure
+    }
+
     pub(crate) fn invariant(stage: &'static str, summary: impl Into<String>) -> Self {
         Self {
             stage,
             summary: summary.into(),
+            failure_kind: None,
             progress: Box::new(AppProgress {
                 observed_versions: Vec::new(),
                 published_versions: Vec::new(),
@@ -102,6 +111,10 @@ impl AppError {
 
     pub fn stage(&self) -> &'static str {
         self.stage
+    }
+
+    pub fn failure_kind(&self) -> Option<ProgressFailureKind> {
+        self.failure_kind
     }
 
     pub fn summary(&self) -> &str {

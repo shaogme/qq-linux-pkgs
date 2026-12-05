@@ -17,12 +17,13 @@ use tokio::{
     io::AsyncWriteExt,
     time::sleep,
 };
-use tracing::debug;
 use url::Url;
 
 use qq_release_core::{
-    DiscoveredArtifact, DownloadedArtifact, PACKAGE_DOWNLOAD_HOST, PC_CONFIG_HOST, PC_CONFIG_URL,
-    ProbeAddressFamily, ProbeBatch, REQUIRED_ARTIFACTS, SIGNING_URL, UpstreamSource,
+    ArtifactKey, DiscoveredArtifact, DownloadedArtifact, PACKAGE_DOWNLOAD_HOST, PC_CONFIG_HOST,
+    PC_CONFIG_URL, ProbeAddressFamily, ProbeBatch, ProgressAsset, ProgressEventFactory,
+    ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressOperation, REQUIRED_ARTIFACTS,
+    ReleaseVersion, SIGNING_URL, UpstreamSource,
 };
 
 use crate::{doh::DohResolver, edge::EdgeConfigDiscovery, packages::PackageValidator};
@@ -101,6 +102,24 @@ struct SigningResponse {
 enum AttemptFailure {
     Retryable(SourceError),
     Fatal(SourceError),
+}
+
+struct SendRequest<'a, F> {
+    request: F,
+    stage: &'static str,
+    operation: ProgressOperation,
+    package_attempt: Option<u32>,
+    reporter: &'a ProgressHandle,
+}
+
+struct PackageStreamRequest<'a> {
+    response: Response,
+    file: &'a mut File,
+    expected_size: Option<u64>,
+    asset: ArtifactKey,
+    version: &'a ReleaseVersion,
+    package_attempt: u32,
+    reporter: &'a ProgressHandle,
 }
 
 pub struct TencentSource {
@@ -261,14 +280,17 @@ impl TencentSource {
             .map_err(|_| SourceError::ClientInitialization)
     }
 
-    async fn send_with_retry<F>(
-        &self,
-        mut request: F,
-        stage: &'static str,
-    ) -> Result<Response, SourceError>
+    async fn send_with_retry<F>(&self, request: SendRequest<'_, F>) -> Result<Response, SourceError>
     where
         F: FnMut() -> RequestBuilder,
     {
+        let SendRequest {
+            mut request,
+            stage,
+            operation,
+            package_attempt,
+            reporter,
+        } = request;
         for attempt in 0..MAX_REQUEST_ATTEMPTS {
             match request().send().await {
                 Ok(response) if response.status() == StatusCode::OK => return Ok(response),
@@ -277,7 +299,14 @@ impl TencentSource {
                     if (status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429))
                         && attempt + 1 < MAX_REQUEST_ATTEMPTS
                     {
-                        Self::retry_pause(attempt).await;
+                        Self::retry_pause(
+                            attempt,
+                            operation,
+                            package_attempt,
+                            Some(status.as_u16()),
+                            reporter,
+                        )
+                        .await;
                         continue;
                     }
                     return Err(SourceError::HttpStatus {
@@ -288,7 +317,8 @@ impl TencentSource {
                 Err(error) if error.is_redirect() => return Err(SourceError::UntrustedUrl),
                 Err(error) if error.is_timeout() || error.is_connect() => {
                     if attempt + 1 < MAX_REQUEST_ATTEMPTS {
-                        Self::retry_pause(attempt).await;
+                        Self::retry_pause(attempt, operation, package_attempt, None, reporter)
+                            .await;
                         continue;
                     }
                     return Err(SourceError::RequestFailed { stage });
@@ -299,8 +329,29 @@ impl TencentSource {
         Err(SourceError::RequestFailed { stage })
     }
 
-    async fn retry_pause(attempt: u32) {
+    async fn retry_pause(
+        attempt: u32,
+        operation: ProgressOperation,
+        package_attempt: Option<u32>,
+        http_status: Option<u16>,
+        reporter: &ProgressHandle,
+    ) {
         let delay = RETRY_DELAY_MILLIS * 2_u64.pow(attempt);
+        let mut event = ProgressEventFactory::event(ProgressEventKind::RetryBackoffStarted);
+        event.operation = Some(operation);
+        event.attempt = Some(attempt + 1);
+        event.request_attempt = Some(attempt + 1);
+        event.package_attempt = package_attempt;
+        event.next_attempt = Some(attempt + 2);
+        event.max_attempts = Some(MAX_REQUEST_ATTEMPTS);
+        event.retry_delay_ms = Some(delay);
+        event.http_status = http_status;
+        event.failure_kind = Some(if http_status.is_some() {
+            ProgressFailureKind::RemoteState
+        } else {
+            ProgressFailureKind::Network
+        });
+        reporter.report(event);
         sleep(Duration::from_millis(delay)).await;
     }
 
@@ -374,7 +425,17 @@ impl TencentSource {
         &self,
         artifact: &DiscoveredArtifact,
         source_url: &Url,
+        package_attempt: u32,
+        reporter: &ProgressHandle,
     ) -> Result<Url, SourceError> {
+        let mut started = ProgressEventFactory::event(ProgressEventKind::SigningRequestStarted);
+        started.asset = Some(ProgressAsset::Package(artifact.key));
+        started.version = Some(artifact.declared_version.clone());
+        started.attempt = Some(1);
+        started.request_attempt = Some(1);
+        started.package_attempt = Some(package_attempt);
+        started.operation = Some(ProgressOperation::SigningRequest);
+        reporter.report(started);
         let request = || {
             self.signing_client
                 .post(self.endpoints.signing_url.clone())
@@ -382,7 +443,15 @@ impl TencentSource {
                 .header(SIGNING_HEADER_NAME, SIGNING_HEADER_VALUE)
                 .json(&json!({ "url": source_url.as_str() }))
         };
-        let response = self.send_with_retry(request, "signing").await?;
+        let response = self
+            .send_with_retry(SendRequest {
+                request,
+                stage: "signing",
+                operation: ProgressOperation::SigningRequest,
+                package_attempt: Some(package_attempt),
+                reporter,
+            })
+            .await?;
         let body =
             Self::read_bounded_response(response, MAX_SIGNING_RESPONSE_BYTES, "signing").await?;
         let signing: SigningResponse =
@@ -403,6 +472,12 @@ impl TencentSource {
         {
             return Err(SourceError::UntrustedUrl);
         }
+        let mut succeeded = ProgressEventFactory::event(ProgressEventKind::SigningRequestSucceeded);
+        succeeded.asset = Some(ProgressAsset::Package(artifact.key));
+        succeeded.version = Some(artifact.declared_version.clone());
+        succeeded.package_attempt = Some(package_attempt);
+        succeeded.operation = Some(ProgressOperation::SigningRequest);
+        reporter.report(succeeded);
         Ok(signed_url)
     }
 
@@ -410,23 +485,49 @@ impl TencentSource {
         &self,
         artifact: &DiscoveredArtifact,
         destination: &Path,
+        package_attempt: u32,
+        reporter: &ProgressHandle,
     ) -> Result<DownloadedArtifact, AttemptFailure> {
         let source_url = self
             .validate_discovered_artifact(artifact)
             .map_err(AttemptFailure::fatal)?;
         let signed_url = self
-            .signed_url(artifact, &source_url)
+            .signed_url(artifact, &source_url, package_attempt, reporter)
             .await
             .map_err(AttemptFailure::remote)?;
+        let mut request_started =
+            ProgressEventFactory::event(ProgressEventKind::DownloadRequestStarted);
+        request_started.asset = Some(ProgressAsset::Package(artifact.key));
+        request_started.version = Some(artifact.declared_version.clone());
+        request_started.attempt = Some(1);
+        request_started.request_attempt = Some(1);
+        request_started.package_attempt = Some(package_attempt);
+        request_started.operation = Some(ProgressOperation::PackageDownloadRequest);
+        reporter.report(request_started);
         let response = self
-            .send_with_retry(|| self.download_client.get(signed_url.clone()), "download")
+            .send_with_retry(SendRequest {
+                request: || self.download_client.get(signed_url.clone()),
+                stage: "download",
+                operation: ProgressOperation::PackageDownloadRequest,
+                package_attempt: Some(package_attempt),
+                reporter,
+            })
             .await
             .map_err(AttemptFailure::remote)?;
         let expected_size = response.content_length();
         let (temporary_path, mut file) = Self::create_temporary_file(destination)
             .await
             .map_err(AttemptFailure::fatal)?;
-        let result = Self::stream_package(response, &mut file, expected_size).await;
+        let result = Self::stream_package(PackageStreamRequest {
+            response,
+            file: &mut file,
+            expected_size,
+            asset: artifact.key,
+            version: &artifact.declared_version,
+            package_attempt,
+            reporter,
+        })
+        .await;
         if let Err(failure) = result {
             drop(file);
             let _ = remove_file(&temporary_path).await;
@@ -444,6 +545,13 @@ impl TencentSource {
             let _ = remove_file(&temporary_path).await;
             return Err(AttemptFailure::fatal(error));
         }
+        let mut format = ProgressEventFactory::event(ProgressEventKind::SourceFormatValidated);
+        format.asset = Some(ProgressAsset::Package(artifact.key));
+        format.version = Some(artifact.declared_version.clone());
+        format.attempt = Some(package_attempt);
+        format.package_attempt = Some(package_attempt);
+        format.bytes_transferred = Some(size);
+        reporter.report(format);
         if let Err(error) = hard_link(&temporary_path, destination).await {
             let _ = remove_file(&temporary_path).await;
             return Err(AttemptFailure::fatal(SourceError::FileOperation(error)));
@@ -503,12 +611,32 @@ impl TencentSource {
     }
 
     async fn stream_package(
-        mut response: Response,
-        file: &mut File,
-        expected_size: Option<u64>,
+        request: PackageStreamRequest<'_>,
     ) -> Result<(u64, String), AttemptFailure> {
+        let PackageStreamRequest {
+            mut response,
+            file,
+            expected_size,
+            asset,
+            version,
+            package_attempt,
+            reporter,
+        } = request;
         let mut size = 0_u64;
+        let mut next_threshold = match expected_size {
+            Some(expected) if expected >= 16 * 1024 * 1024 => Some((expected / 10).max(1)),
+            Some(_) => Some(u64::MAX),
+            None => None,
+        };
         let mut digest = Sha256::new();
+        let mut started = ProgressEventFactory::event(ProgressEventKind::PackageStreamStarted);
+        started.asset = Some(ProgressAsset::Package(asset));
+        started.version = Some(version.clone());
+        started.operation = Some(ProgressOperation::PackageDownload);
+        started.attempt = Some(package_attempt);
+        started.package_attempt = Some(package_attempt);
+        started.expected_bytes = expected_size;
+        reporter.report(started);
         while let Some(chunk) = response
             .chunk()
             .await
@@ -523,6 +651,24 @@ impl TencentSource {
             file.write_all(&chunk)
                 .await
                 .map_err(|error| AttemptFailure::fatal(SourceError::FileOperation(error)))?;
+            let threshold = next_threshold.unwrap_or(16 * 1024 * 1024);
+            if size >= threshold {
+                let mut progress =
+                    ProgressEventFactory::event(ProgressEventKind::PackageStreamProgress);
+                progress.asset = Some(ProgressAsset::Package(asset));
+                progress.version = Some(version.clone());
+                progress.operation = Some(ProgressOperation::PackageDownload);
+                progress.attempt = Some(package_attempt);
+                progress.package_attempt = Some(package_attempt);
+                progress.bytes_transferred = Some(size);
+                progress.expected_bytes = expected_size;
+                reporter.report(progress);
+                next_threshold = Some(if expected_size.is_some() {
+                    threshold.saturating_add(expected_size.unwrap_or_default() / 10)
+                } else {
+                    threshold.saturating_add(16 * 1024 * 1024)
+                });
+            }
         }
         if size == 0 || expected_size.is_some_and(|expected| expected != size) {
             return Err(AttemptFailure::Retryable(SourceError::IncompleteDownload));
@@ -530,6 +676,15 @@ impl TencentSource {
         file.flush()
             .await
             .map_err(|error| AttemptFailure::fatal(SourceError::FileOperation(error)))?;
+        let mut completed = ProgressEventFactory::event(ProgressEventKind::PackageStreamCompleted);
+        completed.asset = Some(ProgressAsset::Package(asset));
+        completed.version = Some(version.clone());
+        completed.operation = Some(ProgressOperation::PackageDownload);
+        completed.attempt = Some(package_attempt);
+        completed.package_attempt = Some(package_attempt);
+        completed.bytes_transferred = Some(size);
+        completed.expected_bytes = expected_size;
+        reporter.report(completed);
         Ok((size, encode(digest.finalize())))
     }
 }
@@ -541,9 +696,10 @@ impl UpstreamSource for TencentSource {
         &self,
         route_hosts: &[String],
         address_family: ProbeAddressFamily,
+        reporter: &ProgressHandle,
     ) -> Result<ProbeBatch, Self::Error> {
         self.config_discovery
-            .probe(route_hosts, address_family)
+            .probe(route_hosts, address_family, reporter)
             .await
     }
 
@@ -551,6 +707,7 @@ impl UpstreamSource for TencentSource {
         &self,
         artifact: &DiscoveredArtifact,
         destination: &Path,
+        reporter: &ProgressHandle,
     ) -> Result<DownloadedArtifact, Self::Error> {
         if try_exists(destination)
             .await
@@ -562,17 +719,37 @@ impl UpstreamSource for TencentSource {
             )));
         }
         for attempt in 0..MAX_DOWNLOAD_ATTEMPTS {
-            match self.download_once(artifact, destination).await {
+            let package_attempt = attempt + 1;
+            match self
+                .download_once(artifact, destination, package_attempt, reporter)
+                .await
+            {
                 Ok(downloaded) => {
-                    debug!(
-                        asset = %downloaded.upstream_filename,
-                        size = downloaded.size,
-                        "downloaded and validated Tencent package"
-                    );
                     return Ok(downloaded);
                 }
-                Err(AttemptFailure::Retryable(_error)) if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS => {
-                    Self::retry_pause(attempt).await;
+                Err(AttemptFailure::Retryable(error)) if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS => {
+                    let delay = RETRY_DELAY_MILLIS * 2_u64.pow(attempt);
+                    let mut retry =
+                        ProgressEventFactory::event(ProgressEventKind::RetryBackoffStarted);
+                    retry.operation = Some(ProgressOperation::PackageDownload);
+                    retry.asset = Some(ProgressAsset::Package(artifact.key));
+                    retry.version = Some(artifact.declared_version.clone());
+                    retry.attempt = Some(package_attempt);
+                    retry.package_attempt = Some(package_attempt);
+                    retry.next_attempt = Some(package_attempt + 1);
+                    retry.max_attempts = Some(MAX_DOWNLOAD_ATTEMPTS);
+                    retry.retry_delay_ms = Some(delay);
+                    retry.http_status = match &error {
+                        SourceError::HttpStatus { status, .. } => Some(*status),
+                        _ => None,
+                    };
+                    retry.failure_kind = Some(if retry.http_status.is_some() {
+                        ProgressFailureKind::RemoteState
+                    } else {
+                        ProgressFailureKind::Network
+                    });
+                    reporter.report(retry);
+                    sleep(Duration::from_millis(delay)).await;
                 }
                 Err(AttemptFailure::Retryable(error) | AttemptFailure::Fatal(error)) => {
                     return Err(error);
@@ -600,7 +777,10 @@ mod tests {
         net::Ipv4Addr,
         path::PathBuf,
         process::id,
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
     };
 
     use brotli::CompressorWriter;
@@ -619,6 +799,7 @@ mod tests {
 
     use qq_release_core::{
         DiscoveredArtifact, PROBE_PROFILE_ROUTE_HOST_SEEDS, PackageFormat, ProbeAddressFamily,
+        ProgressEvent, ProgressEventKind, ProgressHandle, ProgressOperation, ProgressReporter,
         REQUIRED_ARTIFACTS, UpstreamSource,
     };
 
@@ -631,6 +812,26 @@ mod tests {
     const CAPTURED_CONFIG: &str = include_str!("../test-assets/pcconfig.json");
 
     static NEXT_TEST_PATH: AtomicU64 = AtomicU64::new(0);
+
+    struct QuietReporter;
+
+    impl ProgressReporter for QuietReporter {
+        fn report(&self, _event: ProgressEvent) {}
+    }
+
+    fn test_reporter() -> &'static ProgressHandle {
+        static REPORTER: OnceLock<ProgressHandle> = OnceLock::new();
+        REPORTER.get_or_init(|| Arc::new(QuietReporter))
+    }
+
+    #[derive(Default)]
+    struct RecordingReporter(Mutex<Vec<ProgressEvent>>);
+
+    impl ProgressReporter for RecordingReporter {
+        fn report(&self, event: ProgressEvent) {
+            self.0.lock().expect("progress events lock").push(event);
+        }
+    }
 
     fn test_destination() -> PathBuf {
         temp_dir().join(format!(
@@ -727,11 +928,11 @@ mod tests {
         let source = source_for(&server);
 
         let first = source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, test_reporter())
             .await
             .expect("first probe");
         let second = source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, test_reporter())
             .await
             .expect("second probe");
 
@@ -857,13 +1058,41 @@ mod tests {
             .mount(&server)
             .await;
         let source = source_for(&server);
+        let capture = Arc::new(RecordingReporter::default());
+        let reporter: ProgressHandle = capture.clone();
 
         let batch = source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, &reporter)
             .await
             .expect("successful probe");
         assert!(batch.is_complete());
         assert_eq!(batch.observations().len(), 9);
+        let events = capture.0.lock().expect("progress events lock").clone();
+        let dns_summary = events
+            .iter()
+            .find(|event| event.kind == ProgressEventKind::DnsSummary)
+            .expect("DNS summary event");
+        assert_eq!(dns_summary.complete, Some(true));
+        assert!(dns_summary.known_candidates.is_some());
+        let matrix_summary = events
+            .iter()
+            .find(|event| event.kind == ProgressEventKind::MatrixSummary)
+            .expect("matrix summary event");
+        assert_eq!(matrix_summary.complete, Some(true));
+        assert_eq!(
+            matrix_summary.completed_connection_routes,
+            matrix_summary.total_connection_routes
+        );
+        let retry = events
+            .iter()
+            .find(|event| {
+                event.kind == ProgressEventKind::RetryBackoffStarted
+                    && event.operation == Some(ProgressOperation::HttpProbe)
+            })
+            .expect("HTTP retry event");
+        assert_eq!(retry.attempt, Some(1));
+        assert_eq!(retry.next_attempt, Some(2));
+        assert_eq!(retry.http_status, Some(503));
         let snapshot = batch.observations()[0].snapshot();
         assert_eq!(snapshot.artifacts.len(), REQUIRED_ARTIFACTS.len());
         assert_eq!(snapshot.source_config.version.to_string(), "3.2.36");
@@ -969,7 +1198,7 @@ mod tests {
         let source = source_for(&server);
 
         let batch = source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, test_reporter())
             .await
             .expect("probe batch");
 
@@ -993,6 +1222,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_dns_reports_a_skip_without_starting_the_http_matrix() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/dns-query"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let source = source_for(&server);
+        let capture = Arc::new(RecordingReporter::default());
+        let reporter: ProgressHandle = capture.clone();
+
+        let batch = source
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, &reporter)
+            .await
+            .expect("failed DNS views produce an incomplete batch");
+
+        assert!(!batch.is_complete());
+        let events = capture.0.lock().expect("progress events lock");
+        let dns_summary = events
+            .iter()
+            .find(|event| event.kind == ProgressEventKind::DnsSummary)
+            .expect("DNS final summary");
+        assert_eq!(dns_summary.complete, Some(false));
+        assert!(dns_summary.failure_count.is_some_and(|count| count > 0));
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == ProgressEventKind::MatrixSkippedDnsIncomplete)
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != ProgressEventKind::MatrixStarted)
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != ProgressEventKind::MatrixSummary)
+        );
+    }
+
+    #[tokio::test]
     async fn probe_records_and_decodes_identity_gzip_brotli_and_zlib_deflate_responses() {
         let server = MockServer::start().await;
         mount_local_doh(&server).await;
@@ -1004,7 +1275,7 @@ mod tests {
         let source = source_for(&server);
 
         let batch = source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, test_reporter())
             .await
             .expect("probe succeeds");
 
@@ -1047,7 +1318,7 @@ mod tests {
         let source = source_for(&server);
 
         let batch = source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, test_reporter())
             .await
             .expect("partial batch is returned");
 
@@ -1065,7 +1336,11 @@ mod tests {
 
         assert!(matches!(
             source
-                .probe_configs(&["https://edge.test".to_owned()], ProbeAddressFamily::Ipv4)
+                .probe_configs(
+                    &["https://edge.test".to_owned()],
+                    ProbeAddressFamily::Ipv4,
+                    test_reporter()
+                )
                 .await,
             Err(SourceError::InvalidProbeConfiguration)
         ));
@@ -1095,6 +1370,7 @@ mod tests {
             .probe_configs(
                 &["EDGE.TEST.".to_owned(), "edge.test".to_owned()],
                 ProbeAddressFamily::Ipv4,
+                test_reporter(),
             )
             .await
             .expect("aliases are normalized and deduplicated");
@@ -1128,7 +1404,7 @@ mod tests {
         let source = source_for(&server);
 
         let batch = source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, test_reporter())
             .await
             .expect("probe batch is returned");
         assert!(!batch.is_complete());
@@ -1163,7 +1439,7 @@ mod tests {
         let source = source_for(&server);
 
         let batch = source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, test_reporter())
             .await
             .expect("probe batch is returned");
         assert!(!batch.is_complete());
@@ -1193,7 +1469,7 @@ mod tests {
         let oversized_source = source_for(&oversized_server);
 
         let oversized_batch = oversized_source
-            .probe_configs(&[], ProbeAddressFamily::Ipv4)
+            .probe_configs(&[], ProbeAddressFamily::Ipv4, test_reporter())
             .await
             .expect("oversized responses are represented in the batch");
         assert!(!oversized_batch.is_complete());
@@ -1229,9 +1505,11 @@ mod tests {
             .await;
         let source = source_for(&server);
         let destination = test_destination();
+        let capture = Arc::new(RecordingReporter::default());
+        let reporter: ProgressHandle = capture.clone();
 
         let downloaded = source
-            .download_verified(&artifact, &destination)
+            .download_verified(&artifact, &destination, &reporter)
             .await
             .expect("package downloads and validates");
         let digest = encode(Sha256::digest(&package));
@@ -1239,6 +1517,19 @@ mod tests {
         assert_eq!(downloaded.sha256, digest);
         assert_eq!(downloaded.source_url, artifact.source_url);
         assert_eq!(read(&destination).await.expect("file exists"), package);
+        let kinds = capture
+            .0
+            .lock()
+            .expect("progress events lock")
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>();
+        assert!(kinds.contains(&ProgressEventKind::SigningRequestStarted));
+        assert!(kinds.contains(&ProgressEventKind::SigningRequestSucceeded));
+        assert!(kinds.contains(&ProgressEventKind::PackageStreamStarted));
+        assert!(kinds.contains(&ProgressEventKind::PackageStreamCompleted));
+        assert!(kinds.contains(&ProgressEventKind::SourceFormatValidated));
+        assert!(!kinds.contains(&ProgressEventKind::PackageStreamProgress));
         let requests = server
             .received_requests()
             .await
@@ -1276,10 +1567,32 @@ mod tests {
             .await;
         let source = source_for(&retry_server);
         let destination = test_destination();
+        let capture = Arc::new(RecordingReporter::default());
+        let reporter: ProgressHandle = capture.clone();
         source
-            .download_verified(&artifact, &destination)
+            .download_verified(&artifact, &destination, &reporter)
             .await
             .expect("temporary server failure is retried");
+        let retry_events = capture
+            .0
+            .lock()
+            .expect("progress events lock")
+            .iter()
+            .filter(|event| event.kind == ProgressEventKind::RetryBackoffStarted)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(retry_events.len(), 1);
+        assert_eq!(
+            retry_events[0].operation,
+            Some(ProgressOperation::PackageDownloadRequest)
+        );
+        assert_eq!(retry_events[0].attempt, Some(1));
+        assert_eq!(retry_events[0].request_attempt, Some(1));
+        assert_eq!(retry_events[0].package_attempt, Some(1));
+        assert_eq!(retry_events[0].next_attempt, Some(2));
+        assert_eq!(retry_events[0].max_attempts, Some(3));
+        assert_eq!(retry_events[0].retry_delay_ms, Some(250));
+        assert_eq!(retry_events[0].http_status, Some(503));
         assert_eq!(
             retry_server
                 .received_requests()
@@ -1299,13 +1612,25 @@ mod tests {
             .await;
         let source = source_for(&permanent_server);
         let destination = test_destination();
+        let capture = Arc::new(RecordingReporter::default());
+        let reporter: ProgressHandle = capture.clone();
         assert!(matches!(
-            source.download_verified(&artifact, &destination).await,
+            source
+                .download_verified(&artifact, &destination, &reporter)
+                .await,
             Err(SourceError::HttpStatus {
                 stage: "download",
                 status: 404
             })
         ));
+        assert!(
+            capture
+                .0
+                .lock()
+                .expect("progress events lock")
+                .iter()
+                .all(|event| event.kind != ProgressEventKind::RetryBackoffStarted)
+        );
         assert_eq!(
             permanent_server
                 .received_requests()
@@ -1333,7 +1658,9 @@ mod tests {
         let source = source_for(&server);
         let destination = test_destination();
         assert!(matches!(
-            source.download_verified(&artifact, &destination).await,
+            source
+                .download_verified(&artifact, &destination, test_reporter())
+                .await,
             Err(SourceError::InvalidSigningResponse)
         ));
         assert!(!destination.exists());
@@ -1345,7 +1672,7 @@ mod tests {
             .expect("write existing destination");
         assert!(matches!(
             source
-                .download_verified(&artifact, &existing_destination)
+                .download_verified(&artifact, &existing_destination, test_reporter())
                 .await,
             Err(SourceError::FileOperation(error))
                 if error.kind() == ErrorKind::AlreadyExists
@@ -1381,7 +1708,7 @@ mod tests {
         let destination = test_destination();
 
         let error = source
-            .download_verified(&artifact, &destination)
+            .download_verified(&artifact, &destination, test_reporter())
             .await
             .expect_err("untrusted signed URL is rejected");
         assert!(matches!(error, SourceError::UntrustedUrl));
@@ -1418,7 +1745,7 @@ mod tests {
         let source = source_for(&server);
         let destination = test_destination();
         let redirect_error = source
-            .download_verified(&artifact, &destination)
+            .download_verified(&artifact, &destination, test_reporter())
             .await
             .expect_err("untrusted redirect is rejected");
         assert!(matches!(redirect_error, SourceError::UntrustedUrl));

@@ -4,8 +4,8 @@ use std::{
 };
 
 use qq_release_core::{
-    ArtifactKey, REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseStore, ReleaseVersion, RemoteAsset,
-    RemoteRelease, RemoteReleaseState, SourceSnapshot,
+    ArtifactKey, ProgressHandle, REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseStore, ReleaseVersion,
+    RemoteAsset, RemoteRelease, RemoteReleaseState, SourceSnapshot,
 };
 use serde_json::from_slice;
 use tokio::fs::read;
@@ -20,6 +20,13 @@ pub(crate) struct DownloadAssetOptions<'a> {
     pub(crate) expected_sha256: Option<&'a str>,
     pub(crate) directory: &'a Path,
     pub(crate) stage: &'static str,
+}
+
+pub(crate) struct VerifyPublishedOptions<'a> {
+    pub(crate) expected: &'a ReleaseManifest,
+    pub(crate) directory: &'a Path,
+    pub(crate) verify_all_contents: bool,
+    pub(crate) reporter: &'a ProgressHandle,
 }
 
 impl ReleaseAuditor {
@@ -92,10 +99,14 @@ impl ReleaseAuditor {
     pub(crate) async fn verify_published<R: ReleaseStore>(
         store: &R,
         remote: &RemoteRelease,
-        expected: &ReleaseManifest,
-        directory: &Path,
-        verify_all_contents: bool,
+        options: VerifyPublishedOptions<'_>,
     ) -> Result<(), AppError> {
+        let VerifyPublishedOptions {
+            expected,
+            directory,
+            verify_all_contents,
+            reporter,
+        } = options;
         if remote.version() != expected.version()
             || remote.tag() != expected.tag()
             || remote.state() != RemoteReleaseState::Published
@@ -145,6 +156,7 @@ impl ReleaseAuditor {
                         directory,
                         stage: "release_audit",
                     },
+                    reporter,
                 )
                 .await?;
             }
@@ -166,6 +178,7 @@ impl ReleaseAuditor {
                 directory,
                 stage: "release_audit",
             },
+            reporter,
         )
         .await?;
         let bytes = read(path)
@@ -186,6 +199,7 @@ impl ReleaseAuditor {
         store: &R,
         remote: &RemoteRelease,
         directory: &Path,
+        reporter: &ProgressHandle,
     ) -> Result<Option<ReleaseManifest>, AppError> {
         let Some(asset) = remote
             .assets()
@@ -204,6 +218,7 @@ impl ReleaseAuditor {
                 directory,
                 stage: "draft",
             },
+            reporter,
         )
         .await?;
         let bytes = read(path)
@@ -217,12 +232,24 @@ impl ReleaseAuditor {
         store: &R,
         remote: &RemoteRelease,
         options: DownloadAssetOptions<'_>,
+        reporter: &ProgressHandle,
     ) -> Result<PathBuf, AppError> {
         let destination = options.directory.join(options.expected_asset.name());
         let downloaded = store
-            .download_asset(remote.tag(), options.expected_asset.name(), &destination)
+            .download_asset(
+                remote.tag(),
+                options.expected_asset.name(),
+                &destination,
+                reporter,
+            )
             .await
-            .map_err(|error| AppError::failure(options.stage, error))?;
+            .map_err(|error| {
+                if options.stage == "draft" {
+                    AppError::network_failure(options.stage, error)
+                } else {
+                    AppError::failure(options.stage, error)
+                }
+            })?;
         if downloaded.name() != options.expected_asset.name()
             || downloaded.download_url() != options.expected_asset.download_url()
             || downloaded.size() != options.expected_asset.size()

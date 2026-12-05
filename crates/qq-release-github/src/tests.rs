@@ -1,16 +1,22 @@
+mod progress;
+
 use std::{
     env, fs,
     path::PathBuf,
     process,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use hex::encode;
 use qq_release_core::{
     APPLICATION_NAME, Architecture, ArtifactKey, ArtifactRecord, PC_CONFIG_URL, PackageFormat,
-    REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseManifestInput, ReleaseStore, ReleaseVersion,
-    RemoteReleaseState, SourceConfig, SourcePolicy,
+    ProgressEvent, ProgressHandle, ProgressReporter, REQUIRED_ARTIFACTS, ReleaseManifest,
+    ReleaseManifestInput, ReleaseStore, ReleaseVersion, RemoteReleaseState, SourceConfig,
+    SourcePolicy,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,6 +26,17 @@ use wiremock::{
 };
 
 use crate::{GitHubError, GitHubReleaseStore};
+
+struct QuietReporter;
+
+impl ProgressReporter for QuietReporter {
+    fn report(&self, _event: ProgressEvent) {}
+}
+
+fn test_reporter() -> &'static ProgressHandle {
+    static REPORTER: OnceLock<ProgressHandle> = OnceLock::new();
+    REPORTER.get_or_init(|| Arc::new(QuietReporter))
+}
 
 struct TemporaryFailureThenSuccess {
     attempts: AtomicUsize,
@@ -192,7 +209,7 @@ async fn inspect_maps_a_draft_release_and_its_digest() {
 
     let result = store(&server)
         .await
-        .inspect(&version())
+        .inspect(&version(), test_reporter())
         .await
         .expect("GitHub draft can be inspected")
         .expect("draft exists");
@@ -221,7 +238,7 @@ async fn retries_transient_github_get_responses_a_bounded_number_of_times() {
 
     let result = store(&server)
         .await
-        .inspect(&version())
+        .inspect(&version(), test_reporter())
         .await
         .expect("temporary failures are retried")
         .expect("release exists");
@@ -240,7 +257,7 @@ async fn stops_after_the_configured_number_of_transient_get_failures() {
 
     let error = store(&server)
         .await
-        .inspect(&version())
+        .inspect(&version(), test_reporter())
         .await
         .expect_err("transient errors are bounded");
     server.verify().await;
@@ -268,7 +285,7 @@ async fn inspect_distinguishes_a_missing_release_from_an_orphan_tag() {
     assert!(
         store(&server)
             .await
-            .inspect(&version())
+            .inspect(&version(), test_reporter())
             .await
             .expect("missing release is a normal result")
             .is_none()
@@ -291,7 +308,7 @@ async fn inspect_distinguishes_a_missing_release_from_an_orphan_tag() {
 
     let error = store(&orphan_server)
         .await
-        .inspect(&version())
+        .inspect(&version(), test_reporter())
         .await
         .expect_err("an orphan tag must stop release creation");
     assert!(matches!(error, GitHubError::TagWithoutRelease { .. }));
@@ -319,7 +336,7 @@ async fn inspect_and_upload_find_draft_releases_in_the_authenticated_paginated_l
 
     let result = store(&server)
         .await
-        .inspect(&version())
+        .inspect(&version(), test_reporter())
         .await
         .expect("draft release can be found in the release listing")
         .expect("draft exists");
@@ -346,7 +363,7 @@ async fn inspect_and_upload_find_draft_releases_in_the_authenticated_paginated_l
     fs::write(&source, bytes).expect("source file can be written");
     let result = store(&server)
         .await
-        .upload_asset("qq-v3.2.36", name, &source)
+        .upload_asset("qq-v3.2.36", name, &source, test_reporter())
         .await
         .expect("assets can be uploaded to a draft found in the listing");
     fs::remove_file(source).expect("source file can be removed");
@@ -387,60 +404,11 @@ async fn creates_a_draft_release_with_manifest_reference() {
 
     let result = store(&server)
         .await
-        .create_draft(release_manifest().version())
+        .create_draft(release_manifest().version(), test_reporter())
         .await
         .expect("draft can be created");
     assert_eq!(result.state(), RemoteReleaseState::Draft);
     assert_eq!(result.version().to_string(), "3.2.36");
-}
-
-#[tokio::test]
-async fn uploads_a_stream_and_verifies_the_remote_bytes_before_returning() {
-    let server = MockServer::start().await;
-    let bytes = b"QQ package bytes";
-    let digest = encode(Sha256::digest(bytes));
-    let name = "sample.deb";
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(api_release(
-            "qq-v3.2.36",
-            true,
-            Vec::new(),
-        )))
-        .mount(&server)
-        .await;
-    mount_tag_ref(&server, 200).await;
-    Mock::given(method("POST"))
-        .and(path("/repos/owner/repo/releases/7/assets"))
-        .and(query_param("name", name))
-        .and(header("authorization", "Bearer secret-token"))
-        .and(header("content-type", "application/octet-stream"))
-        .and(body_bytes(bytes))
-        .respond_with(ResponseTemplate::new(201).set_body_json(api_asset(name, 19, bytes)))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/repo/releases/assets/19"))
-        .and(header("authorization", "Bearer secret-token"))
-        .and(header("accept", "application/octet-stream"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let source = temp_path("upload");
-    fs::write(&source, bytes).expect("source file can be written");
-    let result = store(&server)
-        .await
-        .upload_asset("qq-v3.2.36", name, &source)
-        .await
-        .expect("asset is uploaded and verified");
-    fs::remove_file(source).expect("source file can be removed");
-
-    assert_eq!(result.name(), name);
-    assert_eq!(result.size(), bytes.len() as u64);
-    assert_eq!(result.sha256(), Some(digest.as_str()));
 }
 
 #[tokio::test]
@@ -475,7 +443,7 @@ async fn upload_resumes_an_identical_existing_asset_without_creating_a_duplicate
     fs::write(&source, bytes).expect("source file can be written");
     let result = store(&server)
         .await
-        .upload_asset("qq-v3.2.36", name, &source)
+        .upload_asset("qq-v3.2.36", name, &source, test_reporter())
         .await
         .expect("matching remote asset can be resumed");
     fs::remove_file(source).expect("source file can be removed");
@@ -521,7 +489,7 @@ async fn upload_refuses_to_replace_an_existing_asset_with_different_bytes() {
     fs::write(&source, replacement_bytes).expect("source file can be written");
     let error = store(&server)
         .await
-        .upload_asset("qq-v3.2.36", name, &source)
+        .upload_asset("qq-v3.2.36", name, &source, test_reporter())
         .await
         .expect_err("an existing asset cannot be replaced");
     fs::remove_file(source).expect("source file can be removed");
@@ -564,7 +532,7 @@ async fn upload_detects_remote_bytes_that_differ_from_the_local_file() {
     fs::write(&source, local_bytes).expect("source file can be written");
     let error = store(&server)
         .await
-        .upload_asset("qq-v3.2.36", name, &source)
+        .upload_asset("qq-v3.2.36", name, &source, test_reporter())
         .await
         .expect_err("the uploaded bytes must match the local file");
     fs::remove_file(source).expect("source file can be removed");
@@ -597,7 +565,7 @@ async fn downloads_an_asset_to_the_requested_path_and_checks_its_digest() {
     let destination = temp_path("download");
     let result = store(&server)
         .await
-        .download_asset("qq-v3.2.36", name, &destination)
+        .download_asset("qq-v3.2.36", name, &destination, test_reporter())
         .await
         .expect("asset can be downloaded and checked");
 
@@ -634,7 +602,7 @@ async fn download_removes_a_partial_file_when_the_content_digest_is_wrong() {
     let destination = temp_path("bad-digest-download");
     let error = store(&server)
         .await
-        .download_asset("qq-v3.2.36", "manifest.json", &destination)
+        .download_asset("qq-v3.2.36", "manifest.json", &destination, test_reporter())
         .await
         .expect_err("downloaded bytes must match the API digest");
 
@@ -668,7 +636,7 @@ async fn download_rejects_a_content_length_that_disagrees_with_release_metadata(
     let destination = temp_path("wrong-content-length");
     let error = store(&server)
         .await
-        .download_asset("qq-v3.2.36", "manifest.json", &destination)
+        .download_asset("qq-v3.2.36", "manifest.json", &destination, test_reporter())
         .await
         .expect_err("download length must match the release metadata");
 
@@ -697,7 +665,7 @@ async fn inspect_rejects_published_releases_with_missing_required_assets() {
 
     let error = store(&server)
         .await
-        .inspect(&version())
+        .inspect(&version(), test_reporter())
         .await
         .expect_err("published releases must have the full required asset set");
 
@@ -730,7 +698,7 @@ async fn rejects_untrusted_asset_redirects_without_creating_a_destination() {
     let destination = temp_path("rejected-download");
     let error = store(&server)
         .await
-        .download_asset("qq-v3.2.36", "manifest.json", &destination)
+        .download_asset("qq-v3.2.36", "manifest.json", &destination, test_reporter())
         .await
         .expect_err("untrusted asset redirects are rejected");
     assert!(matches!(error, GitHubError::UntrustedRedirect));
@@ -761,7 +729,7 @@ async fn publishing_is_idempotent_for_already_published_releases() {
 
     let result = store(&server)
         .await
-        .publish("qq-v3.2.36")
+        .publish("qq-v3.2.36", test_reporter())
         .await
         .expect("already published release is returned without mutation");
     assert_eq!(result.state(), RemoteReleaseState::Published);
@@ -799,7 +767,7 @@ async fn publish_marks_a_draft_release_public_only_after_all_assets_exist() {
 
     let result = store(&server)
         .await
-        .publish("qq-v3.2.36")
+        .publish("qq-v3.2.36", test_reporter())
         .await
         .expect("complete draft can be published");
     assert_eq!(result.state(), RemoteReleaseState::Published);
@@ -822,7 +790,7 @@ async fn refuses_to_publish_a_draft_with_missing_assets() {
 
     let error = store(&server)
         .await
-        .publish("qq-v3.2.36")
+        .publish("qq-v3.2.36", test_reporter())
         .await
         .expect_err("incomplete releases cannot be made public");
     assert!(matches!(error, GitHubError::Core(_)));
@@ -840,7 +808,7 @@ async fn api_errors_are_sanitized_and_invalid_configuration_is_rejected() {
 
     let error = store(&server)
         .await
-        .inspect(&version())
+        .inspect(&version(), test_reporter())
         .await
         .expect_err("forbidden response is an error");
     assert!(error.to_string().contains("403"));
@@ -849,7 +817,10 @@ async fn api_errors_are_sanitized_and_invalid_configuration_is_rejected() {
     assert!(GitHubReleaseStore::new("owner/repo", "repo", "token").is_err());
     assert!(GitHubReleaseStore::new("owner", "repo", "  ").is_err());
     assert!(matches!(
-        store(&server).await.publish("qq-v3.2.36/unsafe").await,
+        store(&server)
+            .await
+            .publish("qq-v3.2.36/unsafe", test_reporter())
+            .await,
         Err(GitHubError::InvalidTag)
     ));
 }

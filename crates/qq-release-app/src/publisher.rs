@@ -4,18 +4,19 @@ use std::{
 };
 
 use qq_release_core::{
-    ArtifactKey, ArtifactManifest, ArtifactRecord, DownloadedArtifact, ProbeBatch,
-    REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseManifestInput, ReleasePolicy, ReleaseStore,
-    RemoteAsset, RemoteRelease, RemoteReleaseState, SourcePolicy, SourceSnapshot, UpstreamSource,
+    ArtifactKey, ArtifactManifest, ArtifactRecord, DownloadedArtifact, ProbeBatch, ProgressAsset,
+    ProgressEventFactory, ProgressEventKind, ProgressHandle, ProgressOperation,
+    ProgressRemoteState, REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseManifestInput, ReleasePolicy,
+    ReleaseStore, RemoteAsset, RemoteRelease, RemoteReleaseState, SourcePolicy, SourceSnapshot,
+    UpstreamSource,
 };
 use serde_json::{from_slice, to_vec_pretty};
 use tempfile::tempdir;
 use tokio::{fs, io::AsyncWriteExt};
-use tracing::info;
 
 use crate::{
     AppError, PublicationOutcome, RunOptions,
-    audit::{DownloadAssetOptions, ReleaseAuditor},
+    audit::{DownloadAssetOptions, ReleaseAuditor, VerifyPublishedOptions},
 };
 
 pub struct ReleasePublisher<Source, Store> {
@@ -27,6 +28,16 @@ pub struct ReleasePublisher<Source, Store> {
 struct CandidateRemote {
     snapshot: SourceSnapshot,
     remote: Option<RemoteRelease>,
+    draft_manifest: Option<ReleaseManifest>,
+}
+
+struct CandidatePublication<'a> {
+    manifest: &'a mut ArtifactManifest,
+    snapshot: &'a SourceSnapshot,
+    remote: Option<RemoteRelease>,
+    draft_manifest: Option<ReleaseManifest>,
+    options: &'a RunOptions,
+    reporter: &'a ProgressHandle,
 }
 
 impl<Source, Store> ReleasePublisher<Source, Store>
@@ -47,6 +58,7 @@ where
         manifest: &mut ArtifactManifest,
         batch: ProbeBatch,
         options: RunOptions,
+        reporter: &ProgressHandle,
     ) -> Result<PublicationOutcome, AppError> {
         manifest
             .validate()
@@ -56,7 +68,12 @@ where
             .plan_batch(manifest, &batch)
             .map_err(|error| AppError::failure("discovery", error))?;
         let observed_versions = plan.observed_versions().to_vec();
-        self.audit_indexed_release(manifest)
+        let mut planned = ProgressEventFactory::event(ProgressEventKind::PolicyPlanned);
+        planned.completed = Some(plan.candidates().len() as u64);
+        planned.observation_count = Some(observed_versions.len() as u64);
+        planned.latest_version = manifest.latest_version().cloned();
+        reporter.report(planned);
+        self.audit_indexed_release(manifest, reporter)
             .await
             .map_err(|error| error.with_progress(observed_versions.clone(), Vec::new(), None))?;
 
@@ -71,10 +88,18 @@ where
         }
 
         let mut candidates = Vec::with_capacity(plan.candidates().len());
+        let mut preflight =
+            ProgressEventFactory::event(ProgressEventKind::CandidatePreflightStarted);
+        preflight.total = Some(plan.candidates().len() as u64);
+        reporter.report(preflight);
         for snapshot in plan.candidates() {
+            let mut preflight_item =
+                ProgressEventFactory::event(ProgressEventKind::CandidatePreflightStarted);
+            preflight_item.version = Some(snapshot.source_config.version.clone());
+            reporter.report(preflight_item);
             let remote = self
                 .store
-                .inspect(&snapshot.source_config.version)
+                .inspect(&snapshot.source_config.version, reporter)
                 .await
                 .map_err(|error| {
                     AppError::failure("remote_inspection", error).with_progress(
@@ -83,6 +108,7 @@ where
                         Some(snapshot.source_config.version.clone()),
                     )
                 })?;
+            let mut draft_manifest = None;
             if let Some(remote_release) = remote.as_ref() {
                 match remote_release.state() {
                     RemoteReleaseState::Draft => {
@@ -104,10 +130,11 @@ where
                                 Some(snapshot.source_config.version.clone()),
                             )
                         })?;
-                        if let Some(draft_manifest) = ReleaseAuditor::read_draft_manifest(
+                        draft_manifest = ReleaseAuditor::read_draft_manifest(
                             &self.store,
                             remote_release,
                             workspace.path(),
+                            reporter,
                         )
                         .await
                         .map_err(|error| {
@@ -116,15 +143,21 @@ where
                                 Vec::new(),
                                 Some(snapshot.source_config.version.clone()),
                             )
-                        })? {
-                            ReleaseAuditor::validate_snapshot_manifest(snapshot, &draft_manifest)
+                        })?;
+                        if let Some(saved_manifest) = draft_manifest.as_ref() {
+                            let mut read =
+                                ProgressEventFactory::event(ProgressEventKind::DraftManifestRead);
+                            read.version = Some(snapshot.source_config.version.clone());
+                            read.remote_state = Some(ProgressRemoteState::Draft);
+                            reporter.report(read);
+                            ReleaseAuditor::validate_snapshot_manifest(snapshot, saved_manifest)
                                 .map_err(|error| {
-                                error.with_progress(
-                                    observed_versions.clone(),
-                                    Vec::new(),
-                                    Some(snapshot.source_config.version.clone()),
-                                )
-                            })?;
+                                    error.with_progress(
+                                        observed_versions.clone(),
+                                        Vec::new(),
+                                        Some(snapshot.source_config.version.clone()),
+                                    )
+                                })?;
                         }
                     }
                     RemoteReleaseState::Published => {
@@ -145,8 +178,14 @@ where
             candidates.push(CandidateRemote {
                 snapshot: snapshot.clone(),
                 remote,
+                draft_manifest,
             });
         }
+        let mut preflight_done =
+            ProgressEventFactory::event(ProgressEventKind::CandidatePreflightCompleted);
+        preflight_done.completed = Some(candidates.len() as u64);
+        preflight_done.total = Some(candidates.len() as u64);
+        reporter.report(preflight_done);
 
         if !candidates.is_empty() && !is_utc_timestamp(options.published_at()) {
             return Err(AppError::invariant(
@@ -159,24 +198,60 @@ where
         let mut published_versions = Vec::new();
         for candidate in candidates {
             let version = candidate.snapshot.source_config.version.clone();
+            let was_published = candidate
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.state() == RemoteReleaseState::Published);
+            let progress_remote_state = Some(match candidate.remote.as_ref() {
+                Some(remote) if remote.state() == RemoteReleaseState::Draft => {
+                    ProgressRemoteState::Draft
+                }
+                Some(_) => ProgressRemoteState::Published,
+                None => ProgressRemoteState::Missing,
+            });
+            let mut started = ProgressEventFactory::event(ProgressEventKind::CandidateStarted);
+            started.version = Some(version.clone());
+            started.total = Some(candidate.snapshot.artifacts.len() as u64);
+            started.remote_state = progress_remote_state;
+            reporter.report(started);
             let result = match candidate.remote {
                 Some(remote) if remote.state() == RemoteReleaseState::Published => {
-                    self.recover_published_release(manifest, &candidate.snapshot, &remote)
+                    self.recover_published_release(manifest, &candidate.snapshot, &remote, reporter)
                         .await
                 }
                 remote => {
-                    self.publish_candidate(manifest, &candidate.snapshot, remote, &options)
-                        .await
+                    self.publish_candidate(CandidatePublication {
+                        manifest,
+                        snapshot: &candidate.snapshot,
+                        remote,
+                        draft_manifest: candidate.draft_manifest,
+                        options: &options,
+                        reporter,
+                    })
+                    .await
                 }
             };
-            result.map_err(|error| {
-                error.with_progress(
+            if let Err(error) = result {
+                let mut failed = ProgressEventFactory::event(ProgressEventKind::CandidateFailed);
+                failed.version = Some(version.clone());
+                failed.remote_state = progress_remote_state;
+                reporter.report(failed);
+                return Err(error.with_progress(
                     observed_versions.clone(),
                     published_versions.clone(),
                     Some(version.clone()),
-                )
-            })?;
+                ));
+            }
             published_versions.push(version);
+            let mut completed = ProgressEventFactory::event(if was_published {
+                ProgressEventKind::CandidateRecovered
+            } else {
+                ProgressEventKind::CandidatePublished
+            });
+            completed.version = published_versions.last().cloned();
+            completed.completed = Some(published_versions.len() as u64);
+            completed.total = Some(plan.candidates().len() as u64);
+            reporter.report(completed);
         }
 
         let latest = manifest.latest_version().cloned().ok_or_else(|| {
@@ -196,45 +271,44 @@ where
         })
     }
 
-    async fn publish_candidate(
-        &self,
-        manifest: &mut ArtifactManifest,
-        snapshot: &SourceSnapshot,
-        remote: Option<RemoteRelease>,
-        options: &RunOptions,
-    ) -> Result<(), AppError> {
+    async fn publish_candidate(&self, request: CandidatePublication<'_>) -> Result<(), AppError> {
+        let CandidatePublication {
+            manifest,
+            snapshot,
+            remote,
+            draft_manifest,
+            options,
+            reporter,
+        } = request;
         let observed_version = snapshot.source_config.version.clone();
         let tag = format!("qq-v{observed_version}");
         let workspace = tempdir().map_err(|error| AppError::failure("workspace", error))?;
-        let draft_manifest = match remote.as_ref() {
-            Some(remote_release) => {
-                let saved = ReleaseAuditor::read_draft_manifest(
-                    &self.store,
-                    remote_release,
-                    workspace.path(),
-                )
-                .await?;
-                if let Some(saved_manifest) = saved.as_ref() {
-                    ReleaseAuditor::validate_snapshot_manifest(snapshot, saved_manifest)?;
-                }
-                saved
-            }
-            None => None,
-        };
+        if let Some(saved_manifest) = draft_manifest.as_ref() {
+            ReleaseAuditor::validate_snapshot_manifest(snapshot, saved_manifest)?;
+        }
+        let create_draft = remote.is_none();
         let downloaded = self
-            .download_required_assets(snapshot, workspace.path())
+            .download_required_assets(snapshot, workspace.path(), reporter)
             .await?;
         let draft = match remote {
             Some(remote_release) => remote_release,
             None => self
                 .store
-                .create_draft(&observed_version)
+                .create_draft(&observed_version, reporter)
                 .await
-                .map_err(|error| AppError::failure("draft", error))?,
+                .map_err(|error| AppError::network_failure("draft", error))?,
         };
+        if create_draft {
+            let mut created = ProgressEventFactory::event(ProgressEventKind::DraftCreated);
+            created.version = Some(observed_version.clone());
+            created.remote_state = Some(ProgressRemoteState::Draft);
+            reporter.report(created);
+        }
         ReleaseAuditor::validate_draft(&draft, &observed_version)?;
 
-        let uploaded = self.upload_packages(&draft, snapshot, &downloaded).await?;
+        let uploaded = self
+            .upload_packages(&draft, snapshot, &downloaded, reporter)
+            .await?;
         let release_manifest = self.build_release_manifest(
             snapshot,
             &downloaded,
@@ -256,37 +330,65 @@ where
         let manifest_path = self
             .write_release_manifest(&release_manifest, workspace.path())
             .await?;
-        self.upload_release_manifest(&draft, &manifest_path).await?;
+        self.upload_release_manifest(&draft, &manifest_path, reporter)
+            .await?;
         let published = self
             .store
-            .publish(&tag)
+            .publish(&tag, reporter)
             .await
             .map_err(|error| AppError::failure("publication", error))?;
+        if published.state() != RemoteReleaseState::Published
+            || published.version() != &observed_version
+            || published.tag() != tag
+        {
+            return Err(AppError::invariant(
+                "publication",
+                "remote Release did not confirm the requested published version",
+            ));
+        }
+        let mut confirmed = ProgressEventFactory::event(ProgressEventKind::ReleasePublished);
+        confirmed.version = Some(observed_version.clone());
+        confirmed.remote_state = Some(ProgressRemoteState::Published);
+        reporter.report(confirmed);
         ReleaseAuditor::verify_published(
             &self.store,
             &published,
-            &release_manifest,
-            workspace.path(),
-            false,
+            VerifyPublishedOptions {
+                expected: &release_manifest,
+                directory: workspace.path(),
+                verify_all_contents: false,
+                reporter,
+            },
         )
         .await
         .map_err(|error| AppError::failure("publication", error))?;
         manifest
             .insert_release(release_manifest)
             .map_err(|error| AppError::failure("manifest", error))?;
-        info!(version = %observed_version, "QQ Linux release published");
+        let mut indexed = ProgressEventFactory::event(ProgressEventKind::ManifestIndexed);
+        indexed.version = Some(observed_version.clone());
+        indexed.latest_version = manifest.latest_version().cloned();
+        reporter.report(indexed);
         Ok(())
     }
 
-    async fn audit_indexed_release(&self, manifest: &ArtifactManifest) -> Result<(), AppError> {
+    async fn audit_indexed_release(
+        &self,
+        manifest: &ArtifactManifest,
+        reporter: &ProgressHandle,
+    ) -> Result<(), AppError> {
         if manifest.releases().is_empty() {
             return Ok(());
         }
+        let mut started =
+            ProgressEventFactory::event(ProgressEventKind::IndexedReleaseAuditStarted);
+        started.total = Some(manifest.releases().len() as u64);
+        reporter.report(started);
         let workspace = tempdir().map_err(|error| AppError::failure("workspace", error))?;
         for indexed in manifest.releases() {
             let remote = self
                 .store
-                .inspect(indexed.version())
+                .inspect(indexed.version(), reporter)
                 .await
                 .map_err(|error| AppError::failure("release_audit", error))?
                 .ok_or_else(|| {
@@ -298,12 +400,20 @@ where
             ReleaseAuditor::verify_published(
                 &self.store,
                 &remote,
-                indexed,
-                workspace.path(),
-                false,
+                VerifyPublishedOptions {
+                    expected: indexed,
+                    directory: workspace.path(),
+                    verify_all_contents: false,
+                    reporter,
+                },
             )
             .await?;
         }
+        let mut completed =
+            ProgressEventFactory::event(ProgressEventKind::IndexedReleaseAuditCompleted);
+        completed.completed = Some(manifest.releases().len() as u64);
+        completed.total = Some(manifest.releases().len() as u64);
+        reporter.report(completed);
         Ok(())
     }
 
@@ -312,6 +422,7 @@ where
         manifest: &mut ArtifactManifest,
         snapshot: &SourceSnapshot,
         remote: &RemoteRelease,
+        reporter: &ProgressHandle,
     ) -> Result<(), AppError> {
         if remote.version() != &snapshot.source_config.version {
             return Err(AppError::invariant(
@@ -337,6 +448,7 @@ where
                 directory: workspace.path(),
                 stage: "recovery",
             },
+            reporter,
         )
         .await?;
         let bytes = fs::read(&remote_manifest_path)
@@ -348,15 +460,21 @@ where
         ReleaseAuditor::verify_published(
             &self.store,
             remote,
-            &release_manifest,
-            workspace.path(),
-            true,
+            VerifyPublishedOptions {
+                expected: &release_manifest,
+                directory: workspace.path(),
+                verify_all_contents: true,
+                reporter,
+            },
         )
         .await?;
         manifest
             .insert_release(release_manifest)
             .map_err(|error| AppError::failure("recovery", error))?;
-        info!(version = %snapshot.source_config.version, "recovered published QQ release index");
+        let mut indexed = ProgressEventFactory::event(ProgressEventKind::ManifestIndexed);
+        indexed.version = Some(snapshot.source_config.version.clone());
+        indexed.latest_version = manifest.latest_version().cloned();
+        reporter.report(indexed);
         Ok(())
     }
 
@@ -364,6 +482,7 @@ where
         &self,
         snapshot: &SourceSnapshot,
         directory: &Path,
+        reporter: &ProgressHandle,
     ) -> Result<BTreeMap<ArtifactKey, DownloadedArtifact>, AppError> {
         let mut downloaded = BTreeMap::new();
         for artifact in &snapshot.artifacts {
@@ -371,9 +490,15 @@ where
                 .key
                 .canonical_filename(&snapshot.source_config.version);
             let destination = directory.join(name);
+            let mut started =
+                ProgressEventFactory::event(ProgressEventKind::PackageDownloadStarted);
+            started.version = Some(snapshot.source_config.version.clone());
+            started.asset = Some(ProgressAsset::Package(artifact.key));
+            started.operation = Some(ProgressOperation::PackageDownload);
+            reporter.report(started);
             let package = self
                 .source
-                .download_verified(artifact, &destination)
+                .download_verified(artifact, &destination, reporter)
                 .await
                 .map_err(|error| {
                     AppError::failure(
@@ -399,6 +524,11 @@ where
                     "downloaded package size differs from its verified metadata",
                 ));
             }
+            let mut validated = ProgressEventFactory::event(ProgressEventKind::PackageValidated);
+            validated.version = Some(snapshot.source_config.version.clone());
+            validated.asset = Some(ProgressAsset::Package(artifact.key));
+            validated.bytes_transferred = Some(metadata.len());
+            reporter.report(validated);
             downloaded.insert(artifact.key, package);
         }
         Ok(downloaded)
@@ -409,6 +539,7 @@ where
         draft: &RemoteRelease,
         snapshot: &SourceSnapshot,
         downloaded: &BTreeMap<ArtifactKey, DownloadedArtifact>,
+        reporter: &ProgressHandle,
     ) -> Result<BTreeMap<ArtifactKey, RemoteAsset>, AppError> {
         let mut uploaded = BTreeMap::new();
         for artifact in &snapshot.artifacts {
@@ -420,7 +551,7 @@ where
                 .canonical_filename(&snapshot.source_config.version);
             let remote = self
                 .store
-                .upload_asset(draft.tag(), &name, &package.path)
+                .upload_asset(draft.tag(), &name, &package.path, reporter)
                 .await
                 .map_err(|error| AppError::failure("upload", error))?;
             if remote.name() != name
@@ -507,13 +638,14 @@ where
         &self,
         draft: &RemoteRelease,
         path: &Path,
+        reporter: &ProgressHandle,
     ) -> Result<(), AppError> {
         let metadata = fs::metadata(path)
             .await
             .map_err(|error| AppError::failure("manifest", error))?;
         let uploaded = self
             .store
-            .upload_asset(draft.tag(), "manifest.json", path)
+            .upload_asset(draft.tag(), "manifest.json", path, reporter)
             .await
             .map_err(|error| AppError::failure("upload", error))?;
         if uploaded.name() != "manifest.json" || uploaded.size() != metadata.len() {

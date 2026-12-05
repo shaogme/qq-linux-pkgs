@@ -1,26 +1,27 @@
-use std::{env, io, path::Path, time::Duration};
+mod protocol;
+mod transfer;
 
-use hex::encode;
+pub use protocol::GitHubError;
+
+use std::{env, path::Path, time::Duration};
+
 use reqwest::{
-    Body, Client, Error as RequestError, Method, Response, StatusCode, Url,
-    header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION},
+    Client, Method, Response, StatusCode,
+    header::{ACCEPT, CONTENT_LENGTH, LOCATION},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Error as JsonError, from_slice, json};
-use sha2::{Digest, Sha256};
-use thiserror::Error;
-use tokio::{
-    fs::{self, File},
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
-    time::sleep,
-};
-use tokio_util::io::ReaderStream;
-use tracing::debug;
+use serde_json::{from_slice, json};
+use tokio::time::sleep;
 
 use qq_release_core::{
-    CoreError, ReleaseStore, ReleaseVersion, RemoteAsset, RemoteRelease, RemoteReleaseState,
+    ArtifactKey, ProgressAsset, ProgressEventFactory, ProgressEventKind, ProgressFailureKind,
+    ProgressHandle, ProgressOperation, REQUIRED_ARTIFACTS, ReleaseStore, ReleaseVersion,
+    RemoteAsset, RemoteRelease, RemoteReleaseState,
 };
+
+use protocol::GitHubProtocol;
+use transfer::{AssetDigest, AssetStreamRequest, AssetTransfer, UploadFileRequest};
 
 const API_BASE_URL: &str = "https://api.github.com";
 const UPLOAD_BASE_URL: &str = "https://uploads.github.com";
@@ -32,53 +33,6 @@ const RELEASE_LIST_PAGE_SIZE: usize = 100;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Debug, Error)]
-pub enum GitHubError {
-    #[error("GITHUB_TOKEN is not set")]
-    MissingToken,
-    #[error("invalid GitHub repository configuration")]
-    InvalidConfiguration,
-    #[error("invalid release tag")]
-    InvalidTag,
-    #[error("GitHub API request failed")]
-    Request,
-    #[error("GitHub response JSON is invalid")]
-    Json(#[from] JsonError),
-    #[error("GitHub API returned HTTP {status} while {operation}")]
-    HttpStatus {
-        operation: &'static str,
-        status: StatusCode,
-    },
-    #[error("GitHub tag {tag} exists without a Release")]
-    TagWithoutRelease { tag: String },
-    #[error("GitHub Release {tag} exists but its tag is missing")]
-    ReleaseTagMissing { tag: String },
-    #[error("GitHub Release {tag} already exists")]
-    ReleaseAlreadyExists { tag: String },
-    #[error("GitHub Release {tag} was not found")]
-    ReleaseNotFound { tag: String },
-    #[error("GitHub Release {tag} is already published and immutable")]
-    ReleaseIsPublished { tag: String },
-    #[error("asset {name} was not found in GitHub Release {tag}")]
-    AssetNotFound { tag: String, name: String },
-    #[error("asset {name} conflicts with an existing GitHub Release asset")]
-    AssetConflict { name: String },
-    #[error("asset {name} has an unexpected size")]
-    SizeMismatch { name: String },
-    #[error("asset {name} has an unexpected SHA-256 digest")]
-    DigestMismatch { name: String },
-    #[error("GitHub returned an invalid API response: {0}")]
-    InvalidApiResponse(&'static str),
-    #[error("GitHub asset download redirected to an untrusted destination")]
-    UntrustedRedirect,
-    #[error("GitHub asset download exceeded the redirect limit")]
-    TooManyRedirects,
-    #[error("local asset I/O failed")]
-    Io(#[source] io::Error),
-    #[error(transparent)]
-    Core(#[from] CoreError),
-}
-
 pub struct GitHubReleaseStore {
     owner: String,
     repository: String,
@@ -89,12 +43,12 @@ pub struct GitHubReleaseStore {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ApiAsset {
-    id: u64,
-    name: String,
-    size: u64,
-    browser_download_url: String,
-    digest: Option<String>,
+pub(super) struct ApiAsset {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) browser_download_url: String,
+    pub(super) digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,9 +69,20 @@ struct CreateReleaseRequest<'a> {
     prerelease: bool,
 }
 
-struct AssetDigest {
-    size: u64,
-    sha256: String,
+struct GetRequest<'a> {
+    url: String,
+    accept: &'static str,
+    authenticated: bool,
+    operation: ProgressOperation,
+    reporter: &'a ProgressHandle,
+}
+
+struct AssetTransferRequest<'a> {
+    asset: &'a ApiAsset,
+    destination: Option<&'a Path>,
+    progress_asset: ProgressAsset,
+    version: ReleaseVersion,
+    reporter: &'a ProgressHandle,
 }
 
 impl GitHubReleaseStore {
@@ -150,8 +115,8 @@ impl GitHubReleaseStore {
         api_base_url: String,
         upload_base_url: String,
     ) -> Result<Self, GitHubError> {
-        if !is_repository_component(&owner)
-            || !is_repository_component(&repository)
+        if !GitHubProtocol::is_repository_component(&owner)
+            || !GitHubProtocol::is_repository_component(&repository)
             || token.trim().is_empty()
         {
             return Err(GitHubError::InvalidConfiguration);
@@ -198,10 +163,21 @@ impl GitHubReleaseStore {
         )
     }
 
-    async fn api_request(&self, method: Method, url: String) -> Result<Response, GitHubError> {
+    async fn api_request(
+        &self,
+        method: Method,
+        url: String,
+        reporter: &ProgressHandle,
+    ) -> Result<Response, GitHubError> {
         let response = if method == Method::GET {
-            self.get_with_retry(url, "application/vnd.github+json", true)
-                .await?
+            self.get_with_retry(GetRequest {
+                url,
+                accept: "application/vnd.github+json",
+                authenticated: true,
+                operation: ProgressOperation::GitHubReleaseRead,
+                reporter,
+            })
+            .await?
         } else {
             self.client
                 .request(method, url)
@@ -212,16 +188,20 @@ impl GitHubReleaseStore {
                 .await
                 .map_err(|_| GitHubError::Request)?
         };
-        debug!(status = %response.status(), "GitHub API request completed");
         Ok(response)
     }
 
     async fn get_with_retry(
         &self,
-        url: String,
-        accept: &'static str,
-        authenticated: bool,
+        request_options: GetRequest<'_>,
     ) -> Result<Response, GitHubError> {
+        let GetRequest {
+            url,
+            accept,
+            authenticated,
+            operation,
+            reporter,
+        } = request_options;
         for attempt in 0..MAX_GET_ATTEMPTS {
             let mut request = self.client.get(&url).header(ACCEPT, accept);
             if authenticated {
@@ -231,15 +211,24 @@ impl GitHubReleaseStore {
             }
             match request.send().await {
                 Ok(response)
-                    if is_transient_status(response.status()) && attempt + 1 < MAX_GET_ATTEMPTS =>
+                    if GitHubProtocol::is_transient_status(response.status())
+                        && attempt + 1 < MAX_GET_ATTEMPTS =>
                 {
-                    sleep(retry_delay(attempt)).await;
+                    self.report_retry(
+                        operation,
+                        attempt,
+                        Some(response.status().as_u16()),
+                        reporter,
+                    );
+                    sleep(GitHubProtocol::retry_delay(attempt)).await;
                 }
                 Ok(response) => return Ok(response),
                 Err(error)
-                    if is_transient_request_error(&error) && attempt + 1 < MAX_GET_ATTEMPTS =>
+                    if GitHubProtocol::is_transient_request_error(&error)
+                        && attempt + 1 < MAX_GET_ATTEMPTS =>
                 {
-                    sleep(retry_delay(attempt)).await;
+                    self.report_retry(operation, attempt, None, reporter);
+                    sleep(GitHubProtocol::retry_delay(attempt)).await;
                 }
                 Err(_) => return Err(GitHubError::Request),
             }
@@ -247,28 +236,60 @@ impl GitHubReleaseStore {
         Err(GitHubError::Request)
     }
 
-    async fn release_by_tag(&self, tag: &str) -> Result<Option<ApiRelease>, GitHubError> {
+    fn report_retry(
+        &self,
+        operation: ProgressOperation,
+        failed_attempt: u32,
+        http_status: Option<u16>,
+        reporter: &ProgressHandle,
+    ) {
+        let mut event = ProgressEventFactory::event(ProgressEventKind::RetryBackoffStarted);
+        event.operation = Some(operation);
+        event.attempt = Some(failed_attempt + 1);
+        event.request_attempt = Some(failed_attempt + 1);
+        event.next_attempt = Some(failed_attempt + 2);
+        event.max_attempts = Some(MAX_GET_ATTEMPTS);
+        event.retry_delay_ms = Some(GitHubProtocol::retry_delay(failed_attempt).as_millis() as u64);
+        event.http_status = http_status;
+        event.failure_kind = Some(if http_status.is_some() {
+            ProgressFailureKind::RemoteState
+        } else {
+            ProgressFailureKind::Network
+        });
+        reporter.report(event);
+    }
+
+    async fn release_by_tag(
+        &self,
+        tag: &str,
+        reporter: &ProgressHandle,
+    ) -> Result<Option<ApiRelease>, GitHubError> {
         let response = self
-            .api_request(Method::GET, self.api_url(&format!("releases/tags/{tag}")))
+            .api_request(
+                Method::GET,
+                self.api_url(&format!("releases/tags/{tag}")),
+                reporter,
+            )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
-            return self.release_in_listing_by_tag(tag).await;
+            return self.release_in_listing_by_tag(tag, reporter).await;
         }
-        let response = require_success(response, "reading a Release")?;
+        let response = GitHubProtocol::require_success(response, "reading a Release")?;
         decode_json(response).await.map(Some)
     }
 
     async fn release_in_listing_by_tag(
         &self,
         tag: &str,
+        reporter: &ProgressHandle,
     ) -> Result<Option<ApiRelease>, GitHubError> {
         let mut page = 1_u32;
         loop {
             let url = self.api_url(&format!(
                 "releases?per_page={RELEASE_LIST_PAGE_SIZE}&page={page}"
             ));
-            let response = self.api_request(Method::GET, url).await?;
-            let response = require_success(response, "listing Releases")?;
+            let response = self.api_request(Method::GET, url, reporter).await?;
+            let response = GitHubProtocol::require_success(response, "listing Releases")?;
             let releases: Vec<ApiRelease> = decode_json(response).await?;
             let page_is_full = releases.len() == RELEASE_LIST_PAGE_SIZE;
             if let Some(release) = releases.into_iter().find(|release| release.tag_name == tag) {
@@ -283,25 +304,32 @@ impl GitHubReleaseStore {
         }
     }
 
-    async fn tag_exists(&self, tag: &str) -> Result<bool, GitHubError> {
+    async fn tag_exists(&self, tag: &str, reporter: &ProgressHandle) -> Result<bool, GitHubError> {
         let response = self
-            .api_request(Method::GET, self.api_url(&format!("git/ref/tags/{tag}")))
+            .api_request(
+                Method::GET,
+                self.api_url(&format!("git/ref/tags/{tag}")),
+                reporter,
+            )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(false);
         }
-        require_success(response, "checking a Git tag")?;
+        GitHubProtocol::require_success(response, "checking a Git tag")?;
         Ok(true)
     }
 
-    async fn release_for_tag(&self, tag: &str) -> Result<ApiRelease, GitHubError> {
-        let release =
-            self.release_by_tag(tag)
-                .await?
-                .ok_or_else(|| GitHubError::ReleaseNotFound {
-                    tag: tag.to_owned(),
-                })?;
-        if !self.tag_exists(tag).await? {
+    async fn release_for_tag(
+        &self,
+        tag: &str,
+        reporter: &ProgressHandle,
+    ) -> Result<ApiRelease, GitHubError> {
+        let release = self.release_by_tag(tag, reporter).await?.ok_or_else(|| {
+            GitHubError::ReleaseNotFound {
+                tag: tag.to_owned(),
+            }
+        })?;
+        if !self.tag_exists(tag, reporter).await? {
             return Err(GitHubError::ReleaseTagMissing {
                 tag: tag.to_owned(),
             });
@@ -325,7 +353,7 @@ impl GitHubReleaseStore {
                 "Release ID must be greater than zero",
             ));
         }
-        let version = version_from_tag(&release.tag_name)?;
+        let version = GitHubProtocol::version_from_tag(&release.tag_name)?;
         let state = if release.draft {
             RemoteReleaseState::Draft
         } else {
@@ -350,7 +378,7 @@ impl GitHubReleaseStore {
                 "asset ID must be greater than zero",
             ));
         }
-        let digest = parse_api_digest(asset.digest.as_deref())?;
+        let digest = GitHubProtocol::parse_api_digest(asset.digest.as_deref())?;
         let sha256 = verified_sha256.or(digest);
         let remote = RemoteAsset::new(
             asset.name.clone(),
@@ -380,27 +408,19 @@ impl GitHubReleaseStore {
             && segments[5] == asset.name()
     }
 
-    async fn hash_path(&self, path: &Path) -> Result<(File, AssetDigest), GitHubError> {
-        let mut file = File::open(path).await.map_err(GitHubError::Io)?;
-        let digest = hash_file(&mut file).await?;
-        file.seek(SeekFrom::Start(0))
-            .await
-            .map_err(GitHubError::Io)?;
-        if digest.size == 0 {
-            return Err(GitHubError::InvalidApiResponse(
-                "empty assets cannot be uploaded",
-            ));
-        }
-        Ok((file, digest))
-    }
-
     async fn transfer_asset(
         &self,
-        asset: &ApiAsset,
-        destination: Option<&Path>,
+        request: AssetTransferRequest<'_>,
     ) -> Result<AssetDigest, GitHubError> {
-        let response = self.asset_content_response(asset.id).await?;
-        let response = require_success(response, "downloading a Release asset")?;
+        let AssetTransferRequest {
+            asset,
+            destination,
+            progress_asset,
+            version,
+            reporter,
+        } = request;
+        let response = self.asset_content_response(asset.id, reporter).await?;
+        let response = GitHubProtocol::require_success(response, "downloading a Release asset")?;
         if let Some(length) = response.headers().get(CONTENT_LENGTH) {
             let length = length
                 .to_str()
@@ -415,26 +435,43 @@ impl GitHubReleaseStore {
                 });
             }
         }
-        stream_asset(response, asset, destination).await
+        AssetTransfer::stream_asset(
+            response,
+            AssetStreamRequest {
+                asset,
+                destination,
+                progress_asset,
+                version: &version,
+                reporter,
+            },
+        )
+        .await
     }
 
-    async fn asset_content_response(&self, asset_id: u64) -> Result<Response, GitHubError> {
+    async fn asset_content_response(
+        &self,
+        asset_id: u64,
+        reporter: &ProgressHandle,
+    ) -> Result<Response, GitHubError> {
         let response = self
-            .get_with_retry(
-                self.api_url(&format!("releases/assets/{asset_id}")),
-                "application/octet-stream",
-                true,
-            )
+            .get_with_retry(GetRequest {
+                url: self.api_url(&format!("releases/assets/{asset_id}")),
+                accept: "application/octet-stream",
+                authenticated: true,
+                operation: ProgressOperation::GitHubAssetRead,
+                reporter,
+            })
             .await?;
-        self.follow_asset_redirects(response).await
+        self.follow_asset_redirects(response, reporter).await
     }
 
     async fn follow_asset_redirects(
         &self,
         mut response: Response,
+        reporter: &ProgressHandle,
     ) -> Result<Response, GitHubError> {
         let mut redirects = 0;
-        while is_redirect(response.status()) {
+        while GitHubProtocol::is_redirect(response.status()) {
             if redirects == MAX_ASSET_REDIRECTS {
                 return Err(GitHubError::TooManyRedirects);
             }
@@ -445,37 +482,19 @@ impl GitHubReleaseStore {
                 .ok_or(GitHubError::InvalidApiResponse(
                     "asset redirect did not include a Location header",
                 ))?;
-            let target = trusted_asset_redirect(location)?;
+            let target = GitHubProtocol::trusted_asset_redirect(location)?;
             response = self
-                .get_with_retry(target.to_string(), "application/octet-stream", false)
+                .get_with_retry(GetRequest {
+                    url: target.to_string(),
+                    accept: "application/octet-stream",
+                    authenticated: false,
+                    operation: ProgressOperation::GitHubAssetRead,
+                    reporter,
+                })
                 .await?;
             redirects += 1;
         }
         Ok(response)
-    }
-
-    async fn upload_file(
-        &self,
-        release_id: u64,
-        name: &str,
-        file: File,
-        digest: &AssetDigest,
-    ) -> Result<ApiAsset, GitHubError> {
-        let response = self
-            .client
-            .post(self.upload_url(release_id))
-            .query(&[("name", name)])
-            .bearer_auth(&self.token)
-            .header(ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", API_VERSION)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .header(CONTENT_LENGTH, digest.size.to_string())
-            .body(Body::wrap_stream(ReaderStream::new(file)))
-            .send()
-            .await
-            .map_err(|_| GitHubError::Request)?;
-        let response = require_success(response, "uploading a Release asset")?;
-        decode_json(response).await
     }
 }
 
@@ -485,26 +504,33 @@ impl ReleaseStore for GitHubReleaseStore {
     async fn inspect(
         &self,
         version: &ReleaseVersion,
+        reporter: &ProgressHandle,
     ) -> Result<Option<RemoteRelease>, Self::Error> {
         let tag = format!("qq-v{version}");
-        match self.release_by_tag(&tag).await? {
-            Some(release) if self.tag_exists(&tag).await? => {
+        match self.release_by_tag(&tag, reporter).await? {
+            Some(release) if self.tag_exists(&tag, reporter).await? => {
                 self.remote_release(release, &tag).map(Some)
             }
             Some(_) => Err(GitHubError::ReleaseTagMissing { tag }),
-            None if self.tag_exists(&tag).await? => Err(GitHubError::TagWithoutRelease { tag }),
+            None if self.tag_exists(&tag, reporter).await? => {
+                Err(GitHubError::TagWithoutRelease { tag })
+            }
             None => Ok(None),
         }
     }
 
-    async fn create_draft(&self, version: &ReleaseVersion) -> Result<RemoteRelease, Self::Error> {
+    async fn create_draft(
+        &self,
+        version: &ReleaseVersion,
+        reporter: &ProgressHandle,
+    ) -> Result<RemoteRelease, Self::Error> {
         let tag = format!("qq-v{version}");
-        if self.release_by_tag(&tag).await?.is_some() {
+        if self.release_by_tag(&tag, reporter).await?.is_some() {
             return Err(GitHubError::ReleaseAlreadyExists {
                 tag: tag.to_owned(),
             });
         }
-        if self.tag_exists(&tag).await? {
+        if self.tag_exists(&tag, reporter).await? {
             return Err(GitHubError::TagWithoutRelease {
                 tag: tag.to_owned(),
             });
@@ -526,7 +552,7 @@ impl ReleaseStore for GitHubReleaseStore {
             .send()
             .await
             .map_err(|_| GitHubError::Request)?;
-        let response = require_success(response, "creating a draft Release")?;
+        let response = GitHubProtocol::require_success(response, "creating a draft Release")?;
         let api_release: ApiRelease = decode_json(response).await?;
         if !api_release.draft {
             return Err(GitHubError::InvalidApiResponse(
@@ -541,15 +567,17 @@ impl ReleaseStore for GitHubReleaseStore {
         tag: &str,
         name: &str,
         path: &Path,
+        reporter: &ProgressHandle,
     ) -> Result<RemoteAsset, Self::Error> {
-        version_from_tag(tag)?;
-        let release = self.release_for_tag(tag).await?;
+        let version = GitHubProtocol::version_from_tag(tag)?;
+        let progress_asset = asset_identity(name, &version);
+        let release = self.release_for_tag(tag, reporter).await?;
         if !release.draft {
             return Err(GitHubError::ReleaseIsPublished {
                 tag: tag.to_owned(),
             });
         }
-        let (file, local_digest) = self.hash_path(path).await?;
+        let (file, local_digest) = AssetTransfer::hash_path(path).await?;
         let download_url = format!(
             "https://github.com/{}/{}/releases/download/{tag}/{name}",
             self.owner, self.repository
@@ -561,7 +589,15 @@ impl ReleaseStore for GitHubReleaseStore {
             download_url,
         )?;
         if let Some(existing) = release.assets.iter().find(|asset| asset.name == name) {
-            let remote_digest = self.transfer_asset(existing, None).await?;
+            let remote_digest = self
+                .transfer_asset(AssetTransferRequest {
+                    asset: existing,
+                    destination: None,
+                    progress_asset,
+                    version: version.clone(),
+                    reporter,
+                })
+                .await?;
             if remote_digest.size != local_digest.size {
                 return Err(GitHubError::SizeMismatch {
                     name: name.to_owned(),
@@ -572,11 +608,34 @@ impl ReleaseStore for GitHubReleaseStore {
                     name: name.to_owned(),
                 });
             }
+            let mut reused = ProgressEventFactory::event(ProgressEventKind::AssetReusedVerified);
+            reused.asset = Some(progress_asset);
+            reused.version = Some(version);
+            reused.bytes_transferred = Some(remote_digest.size);
+            reporter.report(reused);
             return self.remote_asset(existing, tag, Some(remote_digest.sha256));
         }
-        let uploaded = self
-            .upload_file(release.id, name, file, &local_digest)
-            .await?;
+        let mut upload_started = ProgressEventFactory::event(ProgressEventKind::AssetUploadStarted);
+        upload_started.asset = Some(progress_asset);
+        upload_started.version = Some(version.clone());
+        upload_started.operation = Some(ProgressOperation::AssetUpload);
+        upload_started.expected_bytes = Some(local_digest.size);
+        reporter.report(upload_started);
+        let response = AssetTransfer::upload_file(UploadFileRequest {
+            client: &self.client,
+            url: self.upload_url(release.id),
+            api_version: API_VERSION,
+            token: &self.token,
+            name,
+            file,
+            digest: &local_digest,
+            progress_asset,
+            version: &version,
+            reporter,
+        })
+        .await?;
+        let response = GitHubProtocol::require_success(response, "uploading a Release asset")?;
+        let uploaded: ApiAsset = decode_json(response).await?;
         if uploaded.name != name {
             return Err(GitHubError::InvalidApiResponse(
                 "uploaded asset name did not match the requested name",
@@ -592,7 +651,20 @@ impl ReleaseStore for GitHubReleaseStore {
                 name: name.to_owned(),
             });
         }
-        let remote_digest = self.transfer_asset(&uploaded, None).await?;
+        let mut accepted = ProgressEventFactory::event(ProgressEventKind::AssetApiAccepted);
+        accepted.asset = Some(progress_asset);
+        accepted.version = Some(version.clone());
+        accepted.expected_bytes = Some(local_digest.size);
+        reporter.report(accepted);
+        let remote_digest = self
+            .transfer_asset(AssetTransferRequest {
+                asset: &uploaded,
+                destination: None,
+                progress_asset,
+                version: version.clone(),
+                reporter,
+            })
+            .await?;
         if remote_digest.size != local_digest.size {
             return Err(GitHubError::SizeMismatch {
                 name: name.to_owned(),
@@ -603,6 +675,12 @@ impl ReleaseStore for GitHubReleaseStore {
                 name: name.to_owned(),
             });
         }
+        let mut verified = ProgressEventFactory::event(ProgressEventKind::AssetVerified);
+        verified.asset = Some(progress_asset);
+        verified.version = Some(version);
+        verified.bytes_transferred = Some(remote_digest.size);
+        verified.expected_bytes = Some(local_digest.size);
+        reporter.report(verified);
         self.remote_asset(&uploaded, tag, Some(remote_digest.sha256))
     }
 
@@ -611,9 +689,11 @@ impl ReleaseStore for GitHubReleaseStore {
         tag: &str,
         name: &str,
         destination: &Path,
+        reporter: &ProgressHandle,
     ) -> Result<RemoteAsset, Self::Error> {
-        version_from_tag(tag)?;
-        let release = self.release_for_tag(tag).await?;
+        let version = GitHubProtocol::version_from_tag(tag)?;
+        let progress_asset = asset_identity(name, &version);
+        let release = self.release_for_tag(tag, reporter).await?;
         let asset = release
             .assets
             .iter()
@@ -622,13 +702,31 @@ impl ReleaseStore for GitHubReleaseStore {
                 tag: tag.to_owned(),
                 name: name.to_owned(),
             })?;
-        let digest = self.transfer_asset(asset, Some(destination)).await?;
+        let digest = self
+            .transfer_asset(AssetTransferRequest {
+                asset,
+                destination: Some(destination),
+                progress_asset,
+                version: version.clone(),
+                reporter,
+            })
+            .await?;
+        let mut verified = ProgressEventFactory::event(ProgressEventKind::AssetVerified);
+        verified.asset = Some(progress_asset);
+        verified.version = Some(version);
+        verified.bytes_transferred = Some(digest.size);
+        verified.expected_bytes = Some(asset.size);
+        reporter.report(verified);
         self.remote_asset(asset, tag, Some(digest.sha256))
     }
 
-    async fn publish(&self, tag: &str) -> Result<RemoteRelease, Self::Error> {
-        version_from_tag(tag)?;
-        let release = self.release_for_tag(tag).await?;
+    async fn publish(
+        &self,
+        tag: &str,
+        reporter: &ProgressHandle,
+    ) -> Result<RemoteRelease, Self::Error> {
+        GitHubProtocol::version_from_tag(tag)?;
+        let release = self.release_for_tag(tag, reporter).await?;
         if !release.draft {
             return self.remote_release(release, tag);
         }
@@ -650,7 +748,7 @@ impl ReleaseStore for GitHubReleaseStore {
             .send()
             .await
             .map_err(|_| GitHubError::Request)?;
-        let response = require_success(response, "publishing a Release")?;
+        let response = GitHubProtocol::require_success(response, "publishing a Release")?;
         let published: ApiRelease = decode_json(response).await?;
         if published.draft {
             return Err(GitHubError::InvalidApiResponse(
@@ -666,181 +764,39 @@ async fn decode_json<T: DeserializeOwned>(response: Response) -> Result<T, GitHu
     from_slice(&bytes).map_err(GitHubError::Json)
 }
 
-async fn stream_asset(
-    response: Response,
-    asset: &ApiAsset,
-    destination: Option<&Path>,
-) -> Result<AssetDigest, GitHubError> {
-    let mut file = match destination {
-        Some(path) => Some(File::create(path).await.map_err(GitHubError::Io)?),
-        None => None,
-    };
-    let result = async {
-        let mut response = response;
-        let mut hasher = Sha256::new();
-        let mut size = 0_u64;
-        while let Some(chunk) = response.chunk().await.map_err(|_| GitHubError::Request)? {
-            size = size.saturating_add(chunk.len() as u64);
-            if size > asset.size {
-                return Err(GitHubError::SizeMismatch {
-                    name: asset.name.clone(),
-                });
-            }
-            hasher.update(&chunk);
-            if let Some(output) = file.as_mut() {
-                output.write_all(&chunk).await.map_err(GitHubError::Io)?;
-            }
-        }
-        if let Some(output) = file.as_mut() {
-            output.flush().await.map_err(GitHubError::Io)?;
-        }
-        if size != asset.size {
-            return Err(GitHubError::SizeMismatch {
-                name: asset.name.clone(),
-            });
-        }
-        let sha256 = encode(hasher.finalize());
-        if parse_api_digest(asset.digest.as_deref())?.is_some_and(|expected| expected != sha256) {
-            return Err(GitHubError::DigestMismatch {
-                name: asset.name.clone(),
-            });
-        }
-        Ok(AssetDigest { size, sha256 })
+fn asset_identity(name: &str, version: &ReleaseVersion) -> ProgressAsset {
+    if name == "manifest.json" {
+        return ProgressAsset::ReleaseManifest;
     }
-    .await;
-    if result.is_err()
-        && let Some(destination) = destination
-    {
-        let _ = fs::remove_file(destination).await;
-    }
-    result
-}
-
-fn require_success(response: Response, operation: &'static str) -> Result<Response, GitHubError> {
-    if response.status().is_success() {
-        Ok(response)
-    } else {
-        Err(GitHubError::HttpStatus {
-            operation,
-            status: response.status(),
-        })
-    }
-}
-
-async fn hash_file(file: &mut File) -> Result<AssetDigest, GitHubError> {
-    let mut hasher = Sha256::new();
-    let mut size = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).await.map_err(GitHubError::Io)?;
-        if read == 0 {
-            break;
-        }
-        size = size.saturating_add(read as u64);
-        hasher.update(&buffer[..read]);
-    }
-    Ok(AssetDigest {
-        size,
-        sha256: encode(hasher.finalize()),
-    })
-}
-
-fn retry_delay(attempt: u32) -> Duration {
-    Duration::from_millis(250 * 2_u64.pow(attempt))
-}
-
-fn is_transient_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
-    ) || status.is_server_error()
-}
-
-fn is_transient_request_error(error: &RequestError) -> bool {
-    error.is_timeout() || error.is_connect()
-}
-
-fn is_repository_component(value: &str) -> bool {
-    !value.is_empty()
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-fn version_from_tag(tag: &str) -> Result<ReleaseVersion, GitHubError> {
-    let version = tag.strip_prefix("qq-v").ok_or(GitHubError::InvalidTag)?;
-    let parsed = ReleaseVersion::parse(version).map_err(|_| GitHubError::InvalidTag)?;
-    if format!("qq-v{parsed}") != tag {
-        return Err(GitHubError::InvalidTag);
-    }
-    Ok(parsed)
-}
-
-fn parse_api_digest(digest: Option<&str>) -> Result<Option<String>, GitHubError> {
-    let Some(digest) = digest else {
-        return Ok(None);
-    };
-    let Some((algorithm, value)) = digest.split_once(':') else {
-        return Err(GitHubError::InvalidApiResponse(
-            "asset digest did not include an algorithm",
-        ));
-    };
-    if algorithm != "sha256" {
-        return Ok(None);
-    }
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(GitHubError::InvalidApiResponse(
-            "asset SHA-256 digest was malformed",
-        ));
-    }
-    Ok(Some(value.to_owned()))
-}
-
-fn is_redirect(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
-    )
-}
-
-fn trusted_asset_redirect(location: &str) -> Result<Url, GitHubError> {
-    let url = Url::parse(location).map_err(|_| GitHubError::UntrustedRedirect)?;
-    if url.scheme() != "https"
-        || url.port_or_known_default() != Some(443)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || !matches!(
-            url.host_str(),
-            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-        )
-    {
-        return Err(GitHubError::UntrustedRedirect);
-    }
-    Ok(url)
+    REQUIRED_ARTIFACTS
+        .iter()
+        .copied()
+        .find(|key: &ArtifactKey| key.canonical_filename(version) == name)
+        .map(ProgressAsset::Package)
+        .unwrap_or(ProgressAsset::Other)
 }
 
 #[cfg(test)]
 #[test]
 fn transient_statuses_match_the_retry_policy() {
-    assert!(is_transient_status(StatusCode::REQUEST_TIMEOUT));
-    assert!(is_transient_status(StatusCode::TOO_EARLY));
-    assert!(is_transient_status(StatusCode::TOO_MANY_REQUESTS));
-    assert!(is_transient_status(StatusCode::BAD_GATEWAY));
-    assert!(is_transient_status(StatusCode::SERVICE_UNAVAILABLE));
-    assert!(is_transient_status(StatusCode::GATEWAY_TIMEOUT));
-    assert!(!is_transient_status(StatusCode::BAD_REQUEST));
-    assert!(!is_transient_status(StatusCode::FORBIDDEN));
+    assert!(GitHubProtocol::is_transient_status(
+        StatusCode::REQUEST_TIMEOUT
+    ));
+    assert!(GitHubProtocol::is_transient_status(StatusCode::TOO_EARLY));
+    assert!(GitHubProtocol::is_transient_status(
+        StatusCode::TOO_MANY_REQUESTS
+    ));
+    assert!(GitHubProtocol::is_transient_status(StatusCode::BAD_GATEWAY));
+    assert!(GitHubProtocol::is_transient_status(
+        StatusCode::SERVICE_UNAVAILABLE
+    ));
+    assert!(GitHubProtocol::is_transient_status(
+        StatusCode::GATEWAY_TIMEOUT
+    ));
+    assert!(!GitHubProtocol::is_transient_status(
+        StatusCode::BAD_REQUEST
+    ));
+    assert!(!GitHubProtocol::is_transient_status(StatusCode::FORBIDDEN));
 }
 
 #[cfg(test)]
@@ -851,7 +807,7 @@ fn trusted_asset_redirects_require_an_exact_https_host() {
         "https://objects.githubusercontent.com/file?token=secret",
         "https://release-assets.githubusercontent.com:443/file?token=secret",
     ] {
-        assert!(trusted_asset_redirect(location).is_ok());
+        assert!(GitHubProtocol::trusted_asset_redirect(location).is_ok());
     }
     for location in [
         "http://release-assets.githubusercontent.com/file",
@@ -862,7 +818,7 @@ fn trusted_asset_redirects_require_an_exact_https_host() {
         "https://release-assets.githubusercontent.com/file#fragment",
     ] {
         assert!(matches!(
-            trusted_asset_redirect(location),
+            GitHubProtocol::trusted_asset_redirect(location),
             Err(GitHubError::UntrustedRedirect)
         ));
     }

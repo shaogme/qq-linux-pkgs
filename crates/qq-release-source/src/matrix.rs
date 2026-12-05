@@ -26,7 +26,8 @@ use tokio::{
 
 use qq_release_core::{
     ProbeCacheMode, ProbeErrorKind, ProbeFailure, ProbeFailureData, ProbeObservation,
-    ProbeObservationData, ProbeStage, ProbeStopReason,
+    ProbeObservationData, ProbeStage, ProbeStopReason, ProgressEventFactory, ProgressEventKind,
+    ProgressFailureKind, ProgressHandle, ProgressOperation,
 };
 
 use crate::{SourceError, discovery::PcConfigParser, duplicate_json::DuplicateKeyGuard};
@@ -74,6 +75,7 @@ pub(super) struct ProbeRunOptions {
     pub(super) budget: ProbeResourceBudget,
     pub(super) events: mpsc::UnboundedSender<ProbeEvent>,
     pub(super) deadline: Instant,
+    pub(super) reporter: ProgressHandle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,7 +379,24 @@ impl ProbeMatrix {
                     }
                 }
             }
-            sleep(RETRY_DELAY * 2_u32.pow(u32::from(attempt - 1))).await;
+            let delay = RETRY_DELAY * 2_u32.pow(u32::from(attempt - 1));
+            let mut retry = ProgressEventFactory::event(ProgressEventKind::RetryBackoffStarted);
+            retry.operation = Some(ProgressOperation::HttpProbe);
+            retry.attempt = Some(u32::from(attempt));
+            retry.next_attempt = Some(u32::from(attempt) + 1);
+            retry.max_attempts = Some(u32::from(MAX_ATTEMPTS));
+            retry.retry_delay_ms = Some(delay.as_millis() as u64);
+            retry.http_status = last_failure.final_status;
+            retry.route_sequence = Some(variant.sequence);
+            retry.failure_kind = Some(
+                if matches!(&last_failure.error_kind, ProbeErrorKind::HttpStatus) {
+                    ProgressFailureKind::RemoteState
+                } else {
+                    ProgressFailureKind::Network
+                },
+            );
+            options.reporter.report(retry);
+            sleep(delay).await;
         }
         Err(last_failure)
     }

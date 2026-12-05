@@ -4,7 +4,7 @@ use std::{
     fmt::{Display, Formatter, Result as FmtResult},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -15,9 +15,11 @@ use qq_release_core::{
     PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_PROFILE_VERSION, PackageFormat, ProbeAddressFamily,
     ProbeBatch, ProbeCacheMode, ProbeDnsAttempt, ProbeDnsQueryKey, ProbeDnsRecord, ProbeDnsResult,
     ProbeDnsView, ProbeObservation, ProbeObservationData, ProbeProvider, ProbeProviderProfile,
-    ProbeRecordType, ProbeRoute, ProbeRouteInput, ProbeRouteSource, ProbeScope, REQUIRED_ARTIFACTS,
-    ReleaseManifest, ReleaseManifestInput, ReleaseStore, ReleaseVersion, RemoteAsset,
-    RemoteRelease, RemoteReleaseState, SourceConfig, SourcePolicy, SourceSnapshot, UpstreamSource,
+    ProbeRecordType, ProbeRoute, ProbeRouteInput, ProbeRouteSource, ProbeScope, ProgressAsset,
+    ProgressEvent, ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressReporter,
+    REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseManifestInput, ReleaseStore, ReleaseVersion,
+    RemoteAsset, RemoteRelease, RemoteReleaseState, SourceConfig, SourcePolicy, SourceSnapshot,
+    UpstreamSource,
 };
 use serde_json::{Value, to_value, to_vec};
 use sha2::{Digest, Sha256};
@@ -26,6 +28,26 @@ use tokio::fs::{read, write};
 use crate::{PublicationOutcome, ReleasePublisher, RunOptions};
 
 const PUBLISHED_AT: &str = "2026-12-04T03:17:00Z";
+
+struct QuietReporter;
+
+impl ProgressReporter for QuietReporter {
+    fn report(&self, _event: ProgressEvent) {}
+}
+
+fn test_reporter() -> &'static ProgressHandle {
+    static REPORTER: OnceLock<ProgressHandle> = OnceLock::new();
+    REPORTER.get_or_init(|| Arc::new(QuietReporter))
+}
+
+#[derive(Default)]
+struct RecordingReporter(Mutex<Vec<ProgressEvent>>);
+
+impl ProgressReporter for RecordingReporter {
+    fn report(&self, event: ProgressEvent) {
+        self.0.lock().expect("progress events lock").push(event);
+    }
+}
 
 #[derive(Debug)]
 struct TestError;
@@ -53,6 +75,7 @@ struct StoreState {
     uploads: usize,
     downloads: usize,
     publishes: usize,
+    fail_create_draft_once: bool,
     fail_publish_once: bool,
 }
 
@@ -115,6 +138,13 @@ impl MemoryStore {
         self.state.lock().expect("store lock").fail_publish_once = true;
     }
 
+    fn fail_next_create_draft(&self) {
+        self.state
+            .lock()
+            .expect("store lock")
+            .fail_create_draft_once = true;
+    }
+
     fn remove_release(&self, tag: &str) {
         let mut state = self.state.lock().expect("store lock");
         state.releases.remove(tag);
@@ -167,6 +197,7 @@ impl UpstreamSource for MemorySource {
         &self,
         _route_hosts: &[String],
         _address_family: ProbeAddressFamily,
+        _reporter: &ProgressHandle,
     ) -> Result<ProbeBatch, Self::Error> {
         Ok(self.probe_batch())
     }
@@ -175,6 +206,7 @@ impl UpstreamSource for MemorySource {
         &self,
         artifact: &DiscoveredArtifact,
         destination: &Path,
+        _reporter: &ProgressHandle,
     ) -> Result<DownloadedArtifact, Self::Error> {
         self.downloads.fetch_add(1, Ordering::Relaxed);
         if self.fail_version.as_ref() == Some(&artifact.declared_version) {
@@ -199,6 +231,7 @@ impl ReleaseStore for MemoryStore {
     async fn inspect(
         &self,
         version: &ReleaseVersion,
+        _reporter: &ProgressHandle,
     ) -> Result<Option<RemoteRelease>, Self::Error> {
         let tag = format!("qq-v{version}");
         Ok(self
@@ -210,7 +243,11 @@ impl ReleaseStore for MemoryStore {
             .cloned())
     }
 
-    async fn create_draft(&self, version: &ReleaseVersion) -> Result<RemoteRelease, Self::Error> {
+    async fn create_draft(
+        &self,
+        version: &ReleaseVersion,
+        _reporter: &ProgressHandle,
+    ) -> Result<RemoteRelease, Self::Error> {
         let tag = format!("qq-v{version}");
         let release = RemoteRelease::new(
             version.clone(),
@@ -220,6 +257,10 @@ impl ReleaseStore for MemoryStore {
         )
         .map_err(|_| TestError)?;
         let mut state = self.state.lock().expect("store lock");
+        if state.fail_create_draft_once {
+            state.fail_create_draft_once = false;
+            return Err(TestError);
+        }
         state.creates += 1;
         state.releases.insert(tag, release.clone());
         Ok(release)
@@ -230,6 +271,7 @@ impl ReleaseStore for MemoryStore {
         tag: &str,
         name: &str,
         path: &Path,
+        _reporter: &ProgressHandle,
     ) -> Result<RemoteAsset, Self::Error> {
         let bytes = read(path).await.map_err(|_| TestError)?;
         self.state.lock().expect("store lock").uploads += 1;
@@ -241,6 +283,7 @@ impl ReleaseStore for MemoryStore {
         tag: &str,
         name: &str,
         destination: &Path,
+        _reporter: &ProgressHandle,
     ) -> Result<RemoteAsset, Self::Error> {
         let (asset, bytes) = {
             let mut state = self.state.lock().expect("store lock");
@@ -269,7 +312,11 @@ impl ReleaseStore for MemoryStore {
         .map_err(|_| TestError)
     }
 
-    async fn publish(&self, tag: &str) -> Result<RemoteRelease, Self::Error> {
+    async fn publish(
+        &self,
+        tag: &str,
+        _reporter: &ProgressHandle,
+    ) -> Result<RemoteRelease, Self::Error> {
         let mut state = self.state.lock().expect("store lock");
         if state.fail_publish_once {
             state.fail_publish_once = false;
@@ -586,7 +633,12 @@ async fn publishes_verified_assets_and_indexes_the_release() {
     let store = MemoryStore::default();
     let mut manifest = ArtifactManifest::new();
     let result = publisher(&source, &store)
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("publication succeeds");
 
@@ -631,7 +683,12 @@ async fn newer_failure_preserves_older_release_and_stops_the_batch() {
     let store = MemoryStore::default();
     let mut manifest = ArtifactManifest::new();
     let error = publisher(&source, &store)
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect_err("the second version fails");
 
@@ -664,6 +721,7 @@ async fn failed_candidate_stops_before_downloading_a_higher_version() {
             &mut manifest,
             source.probe_batch(),
             RunOptions::new(PUBLISHED_AT),
+            test_reporter(),
         )
         .await
         .expect_err("the middle candidate fails");
@@ -697,14 +755,24 @@ async fn repeated_run_audits_the_release_without_reuploading_assets() {
     let store = MemoryStore::default();
     let mut manifest = ArtifactManifest::new();
     publisher(&source, &store)
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("initial publication succeeds");
     let previous_stats = store.stats();
     source.downloads.store(0, Ordering::Relaxed);
 
     let result = publisher(&source, &store)
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("repeat check succeeds");
 
@@ -723,7 +791,12 @@ async fn recovers_published_release_when_repository_manifest_is_missing_it() {
     let store = MemoryStore::default();
     let mut first_manifest = ArtifactManifest::new();
     publisher(&source, &store)
-        .run(&mut first_manifest, source.probe_batch(), options())
+        .run(
+            &mut first_manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("initial publication succeeds");
     let previous_stats = store.stats();
@@ -735,6 +808,7 @@ async fn recovers_published_release_when_repository_manifest_is_missing_it() {
             &mut missing_index,
             source.probe_batch(),
             RunOptions::new(PUBLISHED_AT),
+            test_reporter(),
         )
         .await
         .expect("published release is recovered");
@@ -767,14 +841,24 @@ async fn mixed_recovery_and_publication_preserve_semantic_version_order() {
     let store = MemoryStore::default();
     let mut initial_manifest = ArtifactManifest::new();
     publisher(&source, &store)
-        .run(&mut initial_manifest, source.probe_batch(), options())
+        .run(
+            &mut initial_manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("initial seed batch publishes");
     store.remove_release("qq-v3.2.35");
 
     let mut manifest = ArtifactManifest::new();
     let result = publisher(&source, &store)
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("missing older release is published before newer recovery");
 
@@ -802,7 +886,12 @@ async fn refuses_to_recover_a_published_release_with_corrupted_asset_bytes() {
     let store = MemoryStore::default();
     let mut indexed_manifest = ArtifactManifest::new();
     publisher(&source, &store)
-        .run(&mut indexed_manifest, source.probe_batch(), options())
+        .run(
+            &mut indexed_manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("initial publication succeeds");
     let version = ReleaseVersion::parse("3.2.36").expect("valid version");
@@ -815,6 +904,7 @@ async fn refuses_to_recover_a_published_release_with_corrupted_asset_bytes() {
             &mut missing_index,
             source.probe_batch(),
             RunOptions::new(PUBLISHED_AT),
+            test_reporter(),
         )
         .await
         .expect_err("recovery must verify the remote package bytes");
@@ -836,9 +926,11 @@ async fn resumes_an_identical_draft_after_publication_failure() {
     store.fail_next_publish();
     let mut manifest = ArtifactManifest::new();
     let publisher = publisher(&source, &store);
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
 
     let error = publisher
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(&mut manifest, source.probe_batch(), options(), &reporter)
         .await
         .expect_err("first publish attempt is interrupted");
     assert_eq!(error.stage(), "publication");
@@ -849,6 +941,7 @@ async fn resumes_an_identical_draft_after_publication_failure() {
             &mut manifest,
             source.probe_batch(),
             RunOptions::new("2026-12-05T03:17:00Z"),
+            &reporter,
         )
         .await
         .expect("identical draft resumes successfully");
@@ -865,6 +958,82 @@ async fn resumes_an_identical_draft_after_publication_failure() {
     assert_eq!(store.stats().creates, 2);
     assert_eq!(store.stats().uploads, 3 * (REQUIRED_ARTIFACTS.len() + 1));
     assert_eq!(store.stats().publishes, 2);
+    assert_eq!(store.stats().downloads, 3);
+    let draft_manifest_reads = capture
+        .0
+        .lock()
+        .expect("progress events lock")
+        .iter()
+        .filter(|event| event.kind == ProgressEventKind::DraftManifestRead)
+        .count();
+    assert_eq!(draft_manifest_reads, 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn draft_creation_network_errors_keep_the_network_failure_kind() {
+    let source = MemorySource::new("3.2.36");
+    let store = MemoryStore::default();
+    store.fail_next_create_draft();
+    let mut manifest = ArtifactManifest::new();
+
+    let error = publisher(&source, &store)
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
+        .await
+        .expect_err("draft creation fails at the GitHub adapter");
+
+    assert_eq!(error.stage(), "draft");
+    assert_eq!(error.failure_kind(), Some(ProgressFailureKind::Network));
+    assert_eq!(
+        error.failed_version(),
+        Some(&ReleaseVersion::parse("3.2.35").expect("version"))
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn progress_events_preserve_preflight_and_publication_boundaries() {
+    let source = MemorySource::new("3.2.36");
+    let store = MemoryStore::default();
+    let mut manifest = ArtifactManifest::new();
+    let capture = Arc::new(RecordingReporter::default());
+    let reporter: ProgressHandle = capture.clone();
+
+    publisher(&source, &store)
+        .run(&mut manifest, source.probe_batch(), options(), &reporter)
+        .await
+        .expect("local publication succeeds");
+
+    let events = capture.0.lock().expect("progress events lock");
+    let preflight_complete = events
+        .iter()
+        .position(|event| event.kind == ProgressEventKind::CandidatePreflightCompleted)
+        .expect("preflight completion event");
+    let first_download = events
+        .iter()
+        .position(|event| event.kind == ProgressEventKind::PackageDownloadStarted)
+        .expect("package download event");
+    assert!(preflight_complete < first_download);
+
+    let release_published = events
+        .iter()
+        .position(|event| event.kind == ProgressEventKind::ReleasePublished)
+        .expect("remote publication event");
+    let manifest_indexed = events
+        .iter()
+        .position(|event| event.kind == ProgressEventKind::ManifestIndexed)
+        .expect("memory manifest event");
+    assert!(release_published < manifest_indexed);
+    assert!(events.iter().all(|event| {
+        event
+            .asset
+            .is_none_or(|asset| !matches!(asset, ProgressAsset::Other))
+    }));
 }
 
 #[cfg(test)]
@@ -883,7 +1052,12 @@ async fn invalid_discovery_fails_before_downloading_or_creating_a_release() {
     let mut manifest = ArtifactManifest::new();
 
     let error = publisher(&source, &store)
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect_err("incomplete discovery is rejected");
 
@@ -906,7 +1080,7 @@ async fn incomplete_probe_batch_fails_before_remote_inspection_or_package_downlo
     let incomplete = ProbeBatch::new(complete.routes().to_vec(), observations, Vec::new(), None);
 
     let error = publisher(&source, &store)
-        .run(&mut manifest, incomplete, options())
+        .run(&mut manifest, incomplete, options(), test_reporter())
         .await
         .expect_err("an incomplete probe cannot reach publishing stages");
 
@@ -925,7 +1099,12 @@ async fn pre_seed_version_is_observed_but_not_published() {
     let mut manifest = ArtifactManifest::new();
 
     let result = publisher(&source, &store)
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("old observations do not block the required seed batch");
 
@@ -963,7 +1142,7 @@ async fn conflicting_probe_batch_fails_before_remote_inspection_or_download() {
 
     assert!(!batch.conflicts().is_empty());
     let error = publisher(&source, &store)
-        .run(&mut manifest, batch, options())
+        .run(&mut manifest, batch, options(), test_reporter())
         .await
         .expect_err("conflicting probe evidence cannot reach the publisher");
 
@@ -986,7 +1165,12 @@ async fn indexed_manifest_requires_its_remote_release_to_exist() {
     let store = MemoryStore::default();
 
     let error = publisher(&source, &store)
-        .run(&mut manifest, source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect_err("manifest and remote release must agree");
 
@@ -1009,19 +1193,34 @@ async fn every_indexed_release_is_audited_before_a_no_update_result() {
     let mut manifest = ArtifactManifest::new();
     let first_source = MemorySource::new("3.2.36");
     publisher(&first_source, &store)
-        .run(&mut manifest, first_source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            first_source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("first release succeeds");
     let second_source = MemorySource::new("3.2.37");
     publisher(&second_source, &store)
-        .run(&mut manifest, second_source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            second_source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect("second release succeeds");
     assert_eq!(manifest.releases().len(), 3);
 
     store.remove_release("qq-v3.2.36");
     let error = publisher(&second_source, &store)
-        .run(&mut manifest, second_source.probe_batch(), options())
+        .run(
+            &mut manifest,
+            second_source.probe_batch(),
+            options(),
+            test_reporter(),
+        )
         .await
         .expect_err("a missing historical indexed release must fail closed");
 

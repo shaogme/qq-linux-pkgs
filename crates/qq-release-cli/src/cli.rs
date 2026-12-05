@@ -11,7 +11,8 @@ use qq_release_app::{PublicationOutcome, ReleasePublisher, RunOptions};
 use qq_release_core::{
     ArtifactManifest, ProbeAddressFamily, ProbeBatch, ProbeConflict, ProbeDiagnostic, ProbeDnsView,
     ProbeFailure, ProbeObservation, ProbeRoute, ProbeRouteInput, ProbeScope, ProbeStopReason,
-    ReleaseVersion, UpstreamSource,
+    ProgressEventFactory, ProgressEventKind, ProgressHandle, ProgressPublishStatus, ReleaseVersion,
+    UpstreamSource,
 };
 use qq_release_github::GitHubReleaseStore;
 use qq_release_source::TencentSource;
@@ -19,10 +20,11 @@ use serde::Serialize;
 use serde_json::to_vec_pretty;
 use tempfile::{Builder as TempDirectoryBuilder, TempDir};
 use tokio::{fs, io::AsyncWriteExt};
-use tracing::{error, info};
 use tracing_subscriber::{EnvFilter, fmt};
 
-use crate::support::{CheckStateFactory, CliFailure, JsonFile, RunMetadata};
+use crate::support::{
+    CheckStateFactory, CliFailure, CliFailureEvent, JsonFile, RunMetadata, TracingProgressReporter,
+};
 
 const PROBE_REPORT_SCHEMA_VERSION: u32 = 1;
 
@@ -87,11 +89,23 @@ struct ProbeReport<'a> {
     stop_reason: Option<ProbeStopReason>,
 }
 
+pub(super) struct PersistOutcome<'a> {
+    pub(super) metadata: &'a RunMetadata,
+    pub(super) manifest: &'a ArtifactManifest,
+    pub(super) outcome: PublicationOutcome,
+    pub(super) indexed_version: Option<ReleaseVersion>,
+    pub(super) reporter: &'a ProgressHandle,
+}
+
 impl Cli {
     pub(super) async fn entry() -> ExitCode {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         let _ = fmt().with_env_filter(filter).try_init();
         let cli = Self::parse();
+        let failure_event = match &cli.command {
+            Command::Publish(_) => CliFailureEvent::Publish,
+            Command::Probe(_) => CliFailureEvent::Probe,
+        };
         let result = match cli.command {
             Command::Publish(arguments) => arguments.run().await,
             Command::Probe(arguments) => arguments.run().await,
@@ -99,11 +113,7 @@ impl Cli {
         match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {
-                error!(
-                    stage = failure.stage(),
-                    summary = failure.summary(),
-                    "QQ release check failed"
-                );
+                failure.log(failure_event);
                 ExitCode::FAILURE
             }
         }
@@ -126,17 +136,25 @@ impl PublishArgs {
         route_hosts: &[String],
         address_family: ProbeAddressFamily,
         report_path: &Path,
+        reporter: &ProgressHandle,
     ) -> Result<ProbeBatch, CliFailure>
     where
         Source: UpstreamSource,
     {
         let batch = source
-            .probe_configs(route_hosts, address_family)
+            .probe_configs(route_hosts, address_family, reporter)
             .await
             .map_err(|_| {
-                CliFailure::new("pcconfig_probe", "pcConfig probe initialization failed")
+                CliFailure::new("pcconfig_probe", "pcConfig probe did not produce a batch")
             })?;
         ProbeArgs::write_report_to_target(report_path, &batch).await?;
+        let mut written = ProgressEventFactory::event(ProgressEventKind::ProbeReportWritten);
+        written.complete = Some(batch.is_complete());
+        written.observation_count = Some(batch.observations().len() as u64);
+        written.failure_count =
+            Some(batch.failures().len() as u64 + batch.conflicts().len() as u64);
+        reporter.report(written);
+        Self::report_probe_summary(reporter, &batch);
         if !batch.is_complete() {
             return Err(CliFailure::new(
                 "pcconfig_probe",
@@ -146,56 +164,108 @@ impl PublishArgs {
         Ok(batch)
     }
 
+    fn report_probe_summary(reporter: &ProgressHandle, batch: &ProbeBatch) {
+        let mut summary = ProgressEventFactory::event(ProgressEventKind::ProbeSummary);
+        summary.complete = Some(batch.is_complete());
+        summary.observation_count = Some(batch.observations().len() as u64);
+        summary.failure_count =
+            Some(batch.failures().len() as u64 + batch.conflicts().len() as u64);
+        summary.view_count = Some(batch.dns_views().len() as u64);
+        summary.stop_reason = batch.stop_reason();
+        reporter.report(summary);
+    }
+
     async fn run(self) -> Result<(), CliFailure> {
         let address_family = self.address_family.into();
         let mut metadata = RunMetadata::capture()?.with_probe_context(address_family, false);
+        let reporter = TracingProgressReporter::handle(metadata.checked_at().to_owned());
         if let Err(failure) = self.validate_file_paths() {
-            if self.failure_state_is_distinct() {
-                self.persist_failure(&metadata, None, &failure).await?;
-            }
-            return Err(failure);
+            return Err(self
+                .persist_preflight_failure(metadata, failure, &reporter)
+                .await);
         }
         if TencentSource::validate_route_hosts(&self.route_hosts).is_err() {
             let failure = CliFailure::new("configuration", "route-host input is invalid");
-            if self.failure_state_is_distinct() {
-                self.persist_failure(&metadata, None, &failure).await?;
-            }
-            return Err(failure);
+            return Err(self
+                .persist_preflight_failure(metadata, failure, &reporter)
+                .await);
         }
         metadata = metadata.with_probe_context(address_family, !self.route_hosts.is_empty());
+        let mut started = ProgressEventFactory::event(ProgressEventKind::PublishStarted);
+        started.address_family = Some(address_family);
+        started.used_transient_route_host = Some(metadata.used_transient_route_host());
+        reporter.report(started);
         let mut manifest = ArtifactManifest::new();
         let mut indexed_version = None;
         match self
-            .execute(&metadata, &mut manifest, &mut indexed_version)
+            .execute(&metadata, &mut manifest, &mut indexed_version, &reporter)
             .await
         {
             Ok(outcome) => {
-                self.persist_result(&metadata, &manifest, outcome, indexed_version)
-                    .await
+                self.persist_result(PersistOutcome {
+                    metadata: &metadata,
+                    manifest: &manifest,
+                    outcome,
+                    indexed_version,
+                    reporter: &reporter,
+                })
+                .await
             }
-            Err(mut failure) => {
+            Err(failure) => {
+                let mut failure = failure.with_run_id(metadata.checked_at().to_owned());
+                let mut manifest_persisted = None;
                 if !failure.published_versions().is_empty() {
-                    if JsonFile::replace(&self.manifest, &manifest, "manifest_write")
-                        .await
-                        .is_ok()
-                    {
-                        indexed_version = manifest.latest_version().cloned();
-                    } else {
-                        failure = CliFailure::new(
-                            "manifest_write",
-                            "could not persist completed release batch progress",
-                        )
-                        .with_progress(
-                            failure.observed_versions().to_vec(),
-                            failure.published_versions().to_vec(),
-                        );
+                    match JsonFile::replace(&self.manifest, &manifest, "manifest_write").await {
+                        Ok(()) => {
+                            indexed_version = manifest.latest_version().cloned();
+                            manifest_persisted = Some(true);
+                            report_manifest_persisted(
+                                &reporter,
+                                manifest.latest_version().cloned(),
+                            );
+                        }
+                        Err(_) => {
+                            failure.record_secondary("manifest_write");
+                            manifest_persisted = Some(false);
+                        }
                     }
                 }
-                self.persist_failure(&metadata, indexed_version, &failure)
-                    .await?;
+                failure.set_persistence_results(manifest_persisted, None);
+                match self
+                    .persist_failure(&metadata, indexed_version, &failure, &reporter)
+                    .await
+                {
+                    Ok(()) => failure.set_persistence_results(manifest_persisted, Some(true)),
+                    Err(write_failure) => {
+                        failure.record_secondary(write_failure.stage());
+                        failure.set_persistence_results(manifest_persisted, Some(false));
+                    }
+                }
                 Err(failure)
             }
         }
+    }
+
+    async fn persist_preflight_failure(
+        &self,
+        metadata: RunMetadata,
+        failure: CliFailure,
+        reporter: &ProgressHandle,
+    ) -> CliFailure {
+        let mut failure = failure.with_run_id(metadata.checked_at().to_owned());
+        if self.failure_state_is_distinct() {
+            match self
+                .persist_failure(&metadata, None, &failure, reporter)
+                .await
+            {
+                Ok(()) => failure.set_persistence_results(None, Some(true)),
+                Err(write_failure) => {
+                    failure.record_secondary(write_failure.stage());
+                    failure.set_persistence_results(None, Some(false));
+                }
+            }
+        }
+        failure
     }
 
     async fn execute(
@@ -203,6 +273,7 @@ impl PublishArgs {
         metadata: &RunMetadata,
         manifest: &mut ArtifactManifest,
         indexed_version: &mut Option<ReleaseVersion>,
+        reporter: &ProgressHandle,
     ) -> Result<PublicationOutcome, CliFailure> {
         *manifest = match JsonFile::read::<ArtifactManifest>(&self.manifest, "manifest").await? {
             Some(manifest) => manifest,
@@ -212,6 +283,10 @@ impl PublishArgs {
             .validate()
             .map_err(|_| CliFailure::new("manifest", "artifact manifest violates its schema"))?;
         *indexed_version = manifest.latest_version().cloned();
+        let mut loaded = ProgressEventFactory::event(ProgressEventKind::ManifestLoaded);
+        loaded.latest_version = indexed_version.clone();
+        loaded.indexed_versions = Some(manifest.releases().len() as u64);
+        reporter.report(loaded);
 
         let source = TencentSource::new().map_err(|_| {
             CliFailure::new(
@@ -219,11 +294,18 @@ impl PublishArgs {
                 "could not initialize Tencent source",
             )
         })?;
+        reporter.report(ProgressEventFactory::event(
+            ProgressEventKind::SourceInitialized,
+        ));
+        let mut probe_started = ProgressEventFactory::event(ProgressEventKind::ProbeStarted);
+        probe_started.address_family = Some(self.address_family.into());
+        reporter.report(probe_started);
         let probe_batch = Self::probe_with_report(
             &source,
             &self.route_hosts,
             self.address_family.into(),
             &self.probe_report,
+            reporter,
         )
         .await?;
         let (owner, repository) = self.repository_components()?;
@@ -233,21 +315,28 @@ impl PublishArgs {
                 "could not initialize GitHub Release access",
             )
         })?;
+        reporter.report(ProgressEventFactory::event(
+            ProgressEventKind::GitHubStoreInitialized,
+        ));
         let publisher = ReleasePublisher::new(source, store);
         let options = RunOptions::new(metadata.checked_at());
+        reporter.report(ProgressEventFactory::event(
+            ProgressEventKind::PublisherStarted,
+        ));
         publisher
-            .run(manifest, probe_batch, options)
+            .run(manifest, probe_batch, options, reporter)
             .await
             .map_err(CliFailure::from_app)
     }
 
-    async fn persist_result(
-        &self,
-        metadata: &RunMetadata,
-        manifest: &ArtifactManifest,
-        outcome: PublicationOutcome,
-        indexed_version: Option<ReleaseVersion>,
-    ) -> Result<(), CliFailure> {
+    async fn persist_result(&self, request: PersistOutcome<'_>) -> Result<(), CliFailure> {
+        let PersistOutcome {
+            metadata,
+            manifest,
+            outcome,
+            indexed_version,
+            reporter,
+        } = request;
         let (observed_versions, published_versions) = match &outcome {
             PublicationOutcome::Published {
                 observed_versions,
@@ -258,26 +347,81 @@ impl PublishArgs {
                 observed_versions, ..
             } => (observed_versions.clone(), Vec::new()),
         };
-        if !published_versions.is_empty()
-            && let Err(_) = JsonFile::replace(&self.manifest, manifest, "manifest_write").await
-        {
-            let failure = CliFailure::new(
-                "manifest_write",
-                "could not persist completed release batch progress",
-            )
-            .with_progress(observed_versions, published_versions);
-            self.persist_failure(metadata, indexed_version, &failure)
-                .await?;
-            return Err(failure);
+        let mut manifest_persisted = None;
+        if !published_versions.is_empty() {
+            match JsonFile::replace(&self.manifest, manifest, "manifest_write").await {
+                Ok(()) => {
+                    manifest_persisted = Some(true);
+                    report_manifest_persisted(reporter, manifest.latest_version().cloned());
+                }
+                Err(_) => {
+                    let mut failure = CliFailure::new(
+                        "manifest_write",
+                        "could not persist completed release batch progress",
+                    )
+                    .with_progress(observed_versions, published_versions);
+                    failure.set_persistence_results(Some(false), None);
+                    match self
+                        .persist_failure(metadata, indexed_version, &failure, reporter)
+                        .await
+                    {
+                        Ok(()) => failure.set_persistence_results(Some(false), Some(true)),
+                        Err(write_failure) => {
+                            failure.record_secondary(write_failure.stage());
+                            failure.set_persistence_results(Some(false), Some(false));
+                        }
+                    }
+                    return Err(failure.with_run_id(metadata.checked_at().to_owned()));
+                }
+            }
         }
         let latest_published_version = if !published_versions.is_empty() {
             manifest.latest_version().cloned()
         } else {
             indexed_version
         };
-        let state = CheckStateFactory::from_outcome(metadata, &outcome, latest_published_version)?;
-        JsonFile::replace(&self.state, &state, "state_write").await?;
-        info!(status = ?state.status(), "QQ release check completed");
+        let state =
+            match CheckStateFactory::from_outcome(metadata, &outcome, latest_published_version) {
+                Ok(state) => state,
+                Err(failure) => {
+                    let mut failure = failure
+                        .with_progress(observed_versions, published_versions)
+                        .with_run_id(metadata.checked_at().to_owned());
+                    failure.set_persistence_results(manifest_persisted, None);
+                    return Err(failure);
+                }
+            };
+        if let Err(mut failure) = JsonFile::replace(&self.state, &state, "state_write").await {
+            failure = failure
+                .with_progress(observed_versions, published_versions)
+                .with_run_id(metadata.checked_at().to_owned());
+            failure.set_persistence_results(manifest_persisted, Some(false));
+            return Err(failure);
+        }
+        let mut persisted = ProgressEventFactory::event(ProgressEventKind::StatePersisted);
+        persisted.status = Some(if published_versions.is_empty() {
+            ProgressPublishStatus::NoNewVersion
+        } else {
+            ProgressPublishStatus::Published
+        });
+        persisted.state_persisted = Some(true);
+        reporter.report(persisted);
+        if published_versions.is_empty() {
+            let mut no_update = ProgressEventFactory::event(ProgressEventKind::NoNewVersion);
+            no_update.observation_count = Some(observed_versions.len() as u64);
+            no_update.latest_version = state.latest_published_version().cloned();
+            reporter.report(no_update);
+        }
+        let mut completed = ProgressEventFactory::event(ProgressEventKind::PublishCompleted);
+        completed.status = Some(if published_versions.is_empty() {
+            ProgressPublishStatus::NoNewVersion
+        } else {
+            ProgressPublishStatus::Published
+        });
+        completed.observation_count = Some(observed_versions.len() as u64);
+        completed.completed_versions = Some(published_versions.len() as u64);
+        completed.latest_version = state.latest_published_version().cloned();
+        reporter.report(completed);
         Ok(())
     }
 
@@ -286,6 +430,7 @@ impl PublishArgs {
         metadata: &RunMetadata,
         indexed_version: Option<ReleaseVersion>,
         failure: &CliFailure,
+        reporter: &ProgressHandle,
     ) -> Result<(), CliFailure> {
         let state = CheckStateFactory::failed(
             metadata,
@@ -294,7 +439,13 @@ impl PublishArgs {
             indexed_version,
             failure,
         )?;
-        JsonFile::replace(&self.state, &state, "state_write").await
+        JsonFile::replace(&self.state, &state, "state_write").await?;
+        let mut persisted = ProgressEventFactory::event(ProgressEventKind::StatePersisted);
+        persisted.status = Some(ProgressPublishStatus::Failed);
+        persisted.state_persisted = Some(true);
+        persisted.manifest_persisted = failure.manifest_persisted();
+        reporter.report(persisted);
+        Ok(())
     }
 
     pub(super) fn repository_components(&self) -> Result<(String, String), CliFailure> {
@@ -367,10 +518,19 @@ impl PublishArgs {
     }
 }
 
+fn report_manifest_persisted(reporter: &ProgressHandle, latest_version: Option<ReleaseVersion>) {
+    let mut event = ProgressEventFactory::event(ProgressEventKind::ManifestPersisted);
+    event.manifest_persisted = Some(true);
+    event.latest_version = latest_version;
+    reporter.report(event);
+}
+
 impl ProbeArgs {
     async fn run(self) -> Result<(), CliFailure> {
         let output = normalize_path(&self.output)?;
         let address_family = self.address_family.into();
+        let metadata = RunMetadata::capture()?;
+        let reporter = TracingProgressReporter::handle(metadata.checked_at().to_owned());
         TencentSource::validate_route_hosts(&self.route_hosts)
             .map_err(|_| CliFailure::new("configuration", "route-host input is invalid"))?;
         if output.file_name().is_none() || path_entry_exists(&output)? {
@@ -399,23 +559,32 @@ impl ProbeArgs {
                 "could not initialize Tencent source",
             )
         })?;
+        reporter.report(ProgressEventFactory::event(
+            ProgressEventKind::SourceInitialized,
+        ));
+        let mut started = ProgressEventFactory::event(ProgressEventKind::ProbeStarted);
+        started.address_family = Some(address_family);
+        reporter.report(started);
         let batch = source
-            .probe_configs(&self.route_hosts, address_family)
+            .probe_configs(&self.route_hosts, address_family, &reporter)
             .await
             .map_err(|_| {
-                CliFailure::new("source_configuration", "probe configuration is invalid")
+                CliFailure::new("pcconfig_probe", "pcConfig probe did not produce a batch")
             })?;
         Self::write_report(staging, &output, &batch).await?;
+        let mut written = ProgressEventFactory::event(ProgressEventKind::ProbeReportWritten);
+        written.complete = Some(batch.is_complete());
+        written.observation_count = Some(batch.observations().len() as u64);
+        written.failure_count =
+            Some(batch.failures().len() as u64 + batch.conflicts().len() as u64);
+        reporter.report(written);
+        PublishArgs::report_probe_summary(&reporter, &batch);
         if !batch.is_complete() {
             return Err(CliFailure::new(
                 "pcconfig_probe",
                 "probe report contains failures, conflicts, or resource limits",
             ));
         }
-        info!(
-            observations = batch.observations().len(),
-            "pcConfig probe completed"
-        );
         Ok(())
     }
 
@@ -615,7 +784,10 @@ mod tests {
         fs::read,
         path::{Path, PathBuf},
         slice::from_ref,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use qq_release_app::PublicationOutcome;
@@ -625,7 +797,8 @@ mod tests {
         ProbeAddressFamily, ProbeBatch, ProbeCacheMode, ProbeDnsAttempt, ProbeDnsQueryKey,
         ProbeDnsRecord, ProbeDnsResult, ProbeDnsView, ProbeObservation, ProbeObservationData,
         ProbeProvider, ProbeProviderProfile, ProbeRecordType, ProbeRoute, ProbeRouteInput,
-        ProbeRouteSource, ProbeScope, ReleaseVersion, SourceConfig, SourceSnapshot, UpstreamSource,
+        ProbeRouteSource, ProbeScope, ProgressEvent, ProgressEventKind, ProgressHandle,
+        ProgressReporter, ReleaseVersion, SourceConfig, SourceSnapshot, UpstreamSource,
     };
     use serde_json::{Value, from_slice, json, to_vec};
     use sha2::{Digest, Sha256};
@@ -634,10 +807,30 @@ mod tests {
 
     use crate::support::{JsonFile, RunMetadata};
 
-    use super::{AddressFamilyArg, ProbeArgs, PublishArgs, TempDirectoryBuilder};
+    use super::{AddressFamilyArg, PersistOutcome, ProbeArgs, PublishArgs, TempDirectoryBuilder};
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+
+    struct QuietReporter;
+
+    impl ProgressReporter for QuietReporter {
+        fn report(&self, _event: ProgressEvent) {}
+    }
+
+    fn test_reporter() -> &'static ProgressHandle {
+        static REPORTER: OnceLock<ProgressHandle> = OnceLock::new();
+        REPORTER.get_or_init(|| Arc::new(QuietReporter))
+    }
+
+    #[derive(Default)]
+    struct RecordingReporter(Mutex<Vec<ProgressEvent>>);
+
+    impl ProgressReporter for RecordingReporter {
+        fn report(&self, event: ProgressEvent) {
+            self.0.lock().expect("progress events lock").push(event);
+        }
+    }
 
     #[derive(Debug)]
     struct ProbeTestError;
@@ -662,6 +855,7 @@ mod tests {
             &self,
             _route_hosts: &[String],
             _address_family: ProbeAddressFamily,
+            _reporter: &ProgressHandle,
         ) -> Result<ProbeBatch, Self::Error> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.batch.clone())
@@ -671,6 +865,7 @@ mod tests {
             &self,
             _artifact: &DiscoveredArtifact,
             _destination: &Path,
+            _reporter: &ProgressHandle,
         ) -> Result<DownloadedArtifact, Self::Error> {
             Err(ProbeTestError)
         }
@@ -977,14 +1172,55 @@ mod tests {
         };
 
         let report = directory.path().join("probe-report");
-        let failure =
-            PublishArgs::probe_with_report(&source, &[], ProbeAddressFamily::Ipv4, &report)
-                .await
-                .expect_err("incomplete probe fails after preserving evidence");
+        let capture = Arc::new(RecordingReporter::default());
+        let reporter: ProgressHandle = capture.clone();
+        let failure = PublishArgs::probe_with_report(
+            &source,
+            &[],
+            ProbeAddressFamily::Ipv4,
+            &report,
+            &reporter,
+        )
+        .await
+        .expect_err("incomplete probe fails after preserving evidence");
 
         assert_eq!(failure.stage(), "pcconfig_probe");
         assert_eq!(source.calls.load(Ordering::Relaxed), 1);
         assert!(report.join("report.json").is_file());
+        let events = capture.0.lock().expect("progress events lock");
+        assert_eq!(
+            events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            [
+                ProgressEventKind::ProbeReportWritten,
+                ProgressEventKind::ProbeSummary,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_report_write_failure_emits_no_completion_event() {
+        let directory = tempdir().expect("temporary directory");
+        let report = directory.path().join("existing-report");
+        create_dir(&report).await.expect("existing report path");
+        let source = ProbeTestSource {
+            batch: complete_probe_batch(),
+            calls: AtomicUsize::new(0),
+        };
+        let capture = Arc::new(RecordingReporter::default());
+        let reporter: ProgressHandle = capture.clone();
+
+        let failure = PublishArgs::probe_with_report(
+            &source,
+            &[],
+            ProbeAddressFamily::Ipv4,
+            &report,
+            &reporter,
+        )
+        .await
+        .expect_err("an existing report path cannot be replaced");
+
+        assert_eq!(failure.stage(), "probe_output");
+        assert!(capture.0.lock().expect("progress events lock").is_empty());
     }
 
     #[tokio::test]
@@ -1093,12 +1329,13 @@ mod tests {
         };
 
         let failure = arguments
-            .persist_result(
-                &metadata,
-                &manifest_value,
-                result,
-                Some(previous_version.clone()),
-            )
+            .persist_result(PersistOutcome {
+                metadata: &metadata,
+                manifest: &manifest_value,
+                outcome: result,
+                indexed_version: Some(previous_version.clone()),
+                reporter: test_reporter(),
+            })
             .await
             .expect_err("manifest write failure is returned");
 

@@ -6,6 +6,7 @@ mod manifest;
 mod policy;
 mod ports;
 mod probe;
+mod progress;
 mod state;
 mod version;
 
@@ -26,6 +27,11 @@ pub use probe::{
     ProbeDnsSourceLink, ProbeDnsView, ProbeErrorKind, ProbeFailure, ProbeFailureData,
     ProbeObservation, ProbeObservationData, ProbeProvider, ProbeProviderProfile, ProbeRecordType,
     ProbeRoute, ProbeRouteInput, ProbeRouteSource, ProbeScope, ProbeStage, ProbeStopReason,
+};
+pub use progress::{
+    ProgressAsset, ProgressEvent, ProgressEventFactory, ProgressEventKind, ProgressFailureKind,
+    ProgressHandle, ProgressOperation, ProgressPhase, ProgressPublishStatus, ProgressRemoteState,
+    ProgressReporter,
 };
 pub use state::{CheckState, CheckStatus};
 pub use version::{

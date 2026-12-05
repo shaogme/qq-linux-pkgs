@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::{
     CoreError, DiscoveredArtifact, DownloadedArtifact, ProbeAddressFamily, ProbeBatch,
-    REQUIRED_ARTIFACTS, ReleaseVersion,
+    ProgressHandle, REQUIRED_ARTIFACTS, ReleaseVersion,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -291,12 +291,14 @@ pub trait UpstreamSource {
         &'a self,
         route_hosts: &'a [String],
         address_family: ProbeAddressFamily,
+        reporter: &'a ProgressHandle,
     ) -> impl Future<Output = Result<ProbeBatch, Self::Error>> + Send + 'a;
 
     fn download_verified<'a>(
         &'a self,
         artifact: &'a DiscoveredArtifact,
         destination: &'a Path,
+        reporter: &'a ProgressHandle,
     ) -> impl Future<Output = Result<DownloadedArtifact, Self::Error>> + Send + 'a;
 }
 
@@ -306,11 +308,13 @@ pub trait ReleaseStore {
     fn inspect<'a>(
         &'a self,
         version: &'a ReleaseVersion,
+        reporter: &'a ProgressHandle,
     ) -> impl Future<Output = Result<Option<RemoteRelease>, Self::Error>> + Send + 'a;
 
     fn create_draft<'a>(
         &'a self,
         version: &'a ReleaseVersion,
+        reporter: &'a ProgressHandle,
     ) -> impl Future<Output = Result<RemoteRelease, Self::Error>> + Send + 'a;
 
     fn upload_asset<'a>(
@@ -318,6 +322,7 @@ pub trait ReleaseStore {
         tag: &'a str,
         name: &'a str,
         path: &'a Path,
+        reporter: &'a ProgressHandle,
     ) -> impl Future<Output = Result<RemoteAsset, Self::Error>> + Send + 'a;
 
     fn download_asset<'a>(
@@ -325,11 +330,13 @@ pub trait ReleaseStore {
         tag: &'a str,
         name: &'a str,
         destination: &'a Path,
+        reporter: &'a ProgressHandle,
     ) -> impl Future<Output = Result<RemoteAsset, Self::Error>> + Send + 'a;
 
     fn publish<'a>(
         &'a self,
         tag: &'a str,
+        reporter: &'a ProgressHandle,
     ) -> impl Future<Output = Result<RemoteRelease, Self::Error>> + Send + 'a;
 }
 
