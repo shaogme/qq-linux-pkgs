@@ -1,6 +1,177 @@
 {
   "schema_version": 1,
   "application": "QQ Linux",
-  "latest_version": null,
-  "releases": []
+  "latest_version": "3.2.36",
+  "releases": [
+    {
+      "schema_version": 1,
+      "application": "QQ Linux",
+      "version": "3.2.35",
+      "tag": "qq-v3.2.35",
+      "published_at": "2026-12-05T17:41:04.923017248Z",
+      "source_policy": "official-pcconfig",
+      "source_config": {
+        "url": "https://qq-web.cdn-go.cn/im.qq.com_new/latest/rainbow/pcConfig.json",
+        "version": "3.2.35",
+        "update_date": "2026-11-03"
+      },
+      "artifacts": [
+        {
+          "name": "QQ_3.2.35_x86_64_deb.deb",
+          "upstream_filename": "QQ_3.2.35_261103_amd64_01.deb",
+          "architecture": "x86_64",
+          "format": "deb",
+          "size": 188287504,
+          "sha256": "7de03862327abbd16da27130413698c9517782b27194afc593bc3abf9b55f9ac",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_amd64_01.deb",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.35/QQ_3.2.35_x86_64_deb.deb"
+        },
+        {
+          "name": "QQ_3.2.35_x86_64_rpm.rpm",
+          "upstream_filename": "QQ_3.2.35_261103_x86_64_01.rpm",
+          "architecture": "x86_64",
+          "format": "rpm",
+          "size": 189962568,
+          "sha256": "dfd8d3dd6b699e5f1ad6855e4f3e5a6a76683d4cfeaf0052f5514c26e6aa5077",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_x86_64_01.rpm",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.35/QQ_3.2.35_x86_64_rpm.rpm"
+        },
+        {
+          "name": "QQ_3.2.35_x86_64_appimage.AppImage",
+          "upstream_filename": "QQ_3.2.35_261103_x86_64_01.AppImage",
+          "architecture": "x86_64",
+          "format": "appimage",
+          "size": 272676061,
+          "sha256": "e24c7fcd89fa45c91b4a7c39c634f85417de61ac02e3f53d139ad01d7fd8d39d",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_x86_64_01.AppImage",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.35/QQ_3.2.35_x86_64_appimage.AppImage"
+        },
+        {
+          "name": "QQ_3.2.35_arm64_deb.deb",
+          "upstream_filename": "QQ_3.2.35_261103_arm64_01.deb",
+          "architecture": "arm64",
+          "format": "deb",
+          "size": 208717176,
+          "sha256": "5f93ea62347dd772c7be4115413c95d2a60d189f3dd81bc194834bd4d7343cf2",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_arm64_01.deb",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.35/QQ_3.2.35_arm64_deb.deb"
+        },
+        {
+          "name": "QQ_3.2.35_arm64_rpm.rpm",
+          "upstream_filename": "QQ_3.2.35_261103_aarch64_01.rpm",
+          "architecture": "arm64",
+          "format": "rpm",
+          "size": 182717033,
+          "sha256": "dca0b59948b4b352b992cc44fbda5cf0d3a45e1b9578e1aa2b62f3c445a29519",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_aarch64_01.rpm",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.35/QQ_3.2.35_arm64_rpm.rpm"
+        },
+        {
+          "name": "QQ_3.2.35_arm64_appimage.AppImage",
+          "upstream_filename": "QQ_3.2.35_261103_arm64_01.AppImage",
+          "architecture": "arm64",
+          "format": "appimage",
+          "size": 277996508,
+          "sha256": "d9d484d91b921c8f2447cd45c15b57e00990d858febb6865e3427e3945b61af3",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_arm64_01.AppImage",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.35/QQ_3.2.35_arm64_appimage.AppImage"
+        },
+        {
+          "name": "QQ_3.2.35_loongarch64_deb.deb",
+          "upstream_filename": "QQ_3.2.35_261103_loongarch64_01.deb",
+          "architecture": "loongarch64",
+          "format": "deb",
+          "size": 181810658,
+          "sha256": "e41dcfcf6729610e5db9a5090964fb01f4487f85f27858301f0c9d3eee747d58",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.37/release/816b3c79/QQ_3.2.35_261103_loongarch64_01.deb",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.35/QQ_3.2.35_loongarch64_deb.deb"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "application": "QQ Linux",
+      "version": "3.2.36",
+      "tag": "qq-v3.2.36",
+      "published_at": "2026-12-05T18:03:50.205905679Z",
+      "source_policy": "official-pcconfig",
+      "source_config": {
+        "url": "https://qq-web.cdn-go.cn/im.qq.com_new/latest/rainbow/pcConfig.json",
+        "version": "3.2.36",
+        "update_date": "2026-12-02"
+      },
+      "artifacts": [
+        {
+          "name": "QQ_3.2.36_x86_64_deb.deb",
+          "upstream_filename": "QQ_3.2.36_261202_amd64_01.deb",
+          "architecture": "x86_64",
+          "format": "deb",
+          "size": 189027264,
+          "sha256": "a294bfa86aa1c660734a061301ee3fe39b3349d707cd27f7bbaf0cb3d6621ec9",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_3.2.36_261202_amd64_01.deb",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.36/QQ_3.2.36_x86_64_deb.deb"
+        },
+        {
+          "name": "QQ_3.2.36_x86_64_rpm.rpm",
+          "upstream_filename": "QQ_3.2.36_261202_x86_64_01.rpm",
+          "architecture": "x86_64",
+          "format": "rpm",
+          "size": 190914132,
+          "sha256": "268a00321ad0faf968c6f5713c25e555d508dbf2abad55a28d2b825fd2eb578f",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_3.2.36_261202_x86_64_01.rpm",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.36/QQ_3.2.36_x86_64_rpm.rpm"
+        },
+        {
+          "name": "QQ_3.2.36_x86_64_appimage.AppImage",
+          "upstream_filename": "QQ_3.2.36_261202_x86_64_01.AppImage",
+          "architecture": "x86_64",
+          "format": "appimage",
+          "size": 273930451,
+          "sha256": "83a97e48c1807520ce200b2947b2961ce18f1fad72995e641e43bace49848de7",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_3.2.36_261202_x86_64_01.AppImage",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.36/QQ_3.2.36_x86_64_appimage.AppImage"
+        },
+        {
+          "name": "QQ_3.2.36_arm64_deb.deb",
+          "upstream_filename": "QQ_3.2.36_261202_arm64_01.deb",
+          "architecture": "arm64",
+          "format": "deb",
+          "size": 210101232,
+          "sha256": "e2d1d25df57ff4c705f95f479f2bbb14be6478a5d3e092bd9de475ec68d2eb80",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_3.2.36_261202_arm64_01.deb",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.36/QQ_3.2.36_arm64_deb.deb"
+        },
+        {
+          "name": "QQ_3.2.36_arm64_rpm.rpm",
+          "upstream_filename": "QQ_3.2.36_261202_aarch64_01.rpm",
+          "architecture": "arm64",
+          "format": "rpm",
+          "size": 183924337,
+          "sha256": "96f77e8184182f54f23c492722a8974e70abbd34c94fca580822fe93ad60dcb4",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_3.2.36_261202_aarch64_01.rpm",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.36/QQ_3.2.36_arm64_rpm.rpm"
+        },
+        {
+          "name": "QQ_3.2.36_arm64_appimage.AppImage",
+          "upstream_filename": "QQ_3.2.36_261202_arm64_01.AppImage",
+          "architecture": "arm64",
+          "format": "appimage",
+          "size": 279813950,
+          "sha256": "379561fe7c3b8c5355ca2bff445141f371acec1686d9ca96ee2a933099667394",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_3.2.36_261202_arm64_01.AppImage",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.36/QQ_3.2.36_arm64_appimage.AppImage"
+        },
+        {
+          "name": "QQ_3.2.36_loongarch64_deb.deb",
+          "upstream_filename": "QQ_3.2.36_261202_loongarch64_01.deb",
+          "architecture": "loongarch64",
+          "format": "deb",
+          "size": 184784324,
+          "sha256": "b01f891a6ddcce85a0822b2a79c56a795490d4495c181b8c1b3523785acf4ae5",
+          "source_url": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_3.2.36_261202_loongarch64_01.deb",
+          "release_asset_url": "https://github.com/shaogme/qq-linux-pkgs/releases/download/qq-v3.2.36/QQ_3.2.36_loongarch64_deb.deb"
+        }
+      ]
+    }
+  ]
 }

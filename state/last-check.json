@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "checked_at": "2026-12-05T18:03:50.205905679Z",
+  "status": "published",
+  "provider_profile": {
+    "id": "qq-pcconfig-doh",
+    "version": 1
+  },
+  "address_family": "ipv4",
+  "used_transient_route_host": false,
+  "observed_versions": [
+    "3.2.34",
+    "3.2.35",
+    "3.2.36"
+  ],
+  "published_versions": [
+    "3.2.35",
+    "3.2.36"
+  ],
+  "latest_published_version": "3.2.36",
+  "workflow_run": "47551321473"
+}
