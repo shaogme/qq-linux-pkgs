@@ -1,0 +1,17 @@
+{
+  "Linux": {
+    "version": "3.2.36",
+    "updateDate": "2026-12-02",
+    "x64DownloadUrl": {
+      "deb": "https://qqdl.gtimg.cn/qqfile/QQ_3.2.36_fixture_amd64_01.deb",
+      "rpm": "https://qqdl.gtimg.cn/qqfile/QQ_3.2.36_fixture_x86_64_01.rpm",
+      "appimage": "https://qqdl.gtimg.cn/qqfile/QQ_3.2.36_fixture_x86_64_01.AppImage"
+    },
+    "armDownloadUrl": {
+      "deb": "https://qqdl.gtimg.cn/qqfile/QQ_3.2.36_fixture_arm64_01.deb",
+      "rpm": "https://qqdl.gtimg.cn/qqfile/QQ_3.2.36_fixture_aarch64_01.rpm",
+      "appimage": "https://qqdl.gtimg.cn/qqfile/QQ_3.2.36_fixture_arm64_01.AppImage"
+    },
+    "loongarchDownloadUrl": "https://qqdl.gtimg.cn/qqfile/QQ_3.2.36_fixture_loongarch64_01.deb"
+  }
+}

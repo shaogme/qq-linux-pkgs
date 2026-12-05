@@ -1,0 +1,87 @@
+name: Publish QQ
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      route_host:
+        description: "可选。profile 已含腾讯路由种子；此项仅为本次手动探测增加一个 DNS 主机名。"
+        required: false
+        type: string
+
+concurrency:
+  group: qq-release-publisher
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the default branch
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch || github.ref_name }}
+
+      - name: Install Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal
+
+      - name: Build publisher
+        id: build
+        run: cargo +1.88.0 build --locked --release -p qq-release-cli
+
+      - name: Run publisher
+        id: publish
+        continue-on-error: true
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          QQ_RELEASE_ROUTE_HOST: ${{ inputs.route_host }}
+          PROBE_REPORT_DIR: ${{ runner.temp }}/qq-release-probe-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP"
+          arguments=(publish --manifest artifacts/manifest.json --state state/last-check.json --probe-report "$PROBE_REPORT_DIR" --address-family ipv4)
+          if [[ -n "$QQ_RELEASE_ROUTE_HOST" ]]; then
+            arguments+=(--route-host "$QQ_RELEASE_ROUTE_HOST")
+          fi
+          ./target/release/qq-release "${arguments[@]}"
+
+      - name: Remove temporary probe report
+        if: ${{ always() }}
+        env:
+          PROBE_REPORT_DIR: ${{ runner.temp }}/qq-release-probe-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$PROBE_REPORT_DIR" == "$RUNNER_TEMP"/qq-release-probe-* ]]; then
+            rm -rf -- "$PROBE_REPORT_DIR"
+          fi
+
+      - name: Commit check state and manifest
+        if: ${{ always() && steps.checkout.outcome == 'success' && steps.build.outcome == 'success' }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f state/last-check.json ]]; then
+            echo "::error::The publisher did not write state/last-check.json; no status will be fabricated."
+            exit 1
+          fi
+          git check-ref-format "refs/heads/$DEFAULT_BRANCH"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- artifacts/manifest.json state/last-check.json
+          if ! git diff --cached --quiet; then
+            checked_date="$(date -u +%F)"
+            check_status="$(jq -r '.status' state/last-check.json)"
+            git commit -m "chore: record QQ release check $checked_date ($check_status)"
+            git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
+          fi
+
+      - name: Return publisher failure after state commit
+        if: ${{ always() && steps.publish.outcome == 'failure' }}
+        run: exit 1

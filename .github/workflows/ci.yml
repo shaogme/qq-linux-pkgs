@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.88.0
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+
+      - name: Check formatting
+        run: cargo +1.88.0 fmt --all -- --check
+
+      - name: Install cargo-cop
+        run: cargo +1.88.0 install cargo-cop --version 0.3.24 --locked
+
+      - name: Run cargo-cop
+        run: cargo +1.88.0 cop --all-targets --all-features --workspace
+
+      - name: Run Clippy
+        run: cargo +1.88.0 clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo +1.88.0 test --locked --workspace --all-targets
+
+      - name: Build publisher
+        run: cargo +1.88.0 build --locked --release -p qq-release-cli
