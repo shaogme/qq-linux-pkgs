@@ -329,7 +329,7 @@ impl GitHubReleaseStore {
         reused.version = Some(request.version.clone());
         reused.bytes_transferred = Some(remote_digest.size);
         request.reporter.report(reused);
-        self.remote_asset(asset, request.tag, Some(remote_digest.sha256))
+        self.remote_asset(asset, request.tag, Some(remote_digest.sha256), true)
     }
 
     fn remote_release(
@@ -357,7 +357,7 @@ impl GitHubReleaseStore {
             .assets
             .iter()
             .filter(|asset| asset.state.as_deref() != Some("starter"))
-            .map(|asset| self.remote_asset(asset, expected_tag, None))
+            .map(|asset| self.remote_asset(asset, expected_tag, None, release.draft))
             .collect::<Result<Vec<_>, _>>()?;
         RemoteRelease::new(version, release.tag_name, state, assets).map_err(GitHubError::Core)
     }
@@ -367,6 +367,7 @@ impl GitHubReleaseStore {
         asset: &ApiAsset,
         expected_tag: &str,
         verified_sha256: Option<String>,
+        allow_untagged_reference: bool,
     ) -> Result<RemoteAsset, GitHubError> {
         if asset.id == 0 {
             return Err(GitHubError::InvalidApiResponse(
@@ -375,22 +376,37 @@ impl GitHubReleaseStore {
         }
         let digest = GitHubProtocol::parse_api_digest(asset.digest.as_deref())?;
         let sha256 = verified_sha256.or(digest);
-        let remote = RemoteAsset::new(
-            asset.name.clone(),
-            asset.size,
-            sha256,
-            asset.browser_download_url.clone(),
-        )?;
-        if !self.asset_location_matches(&remote, expected_tag) {
+        if !self.asset_location_matches(asset, expected_tag, allow_untagged_reference) {
             return Err(GitHubError::InvalidApiResponse(
                 "asset download URL did not match its configured repository and release",
             ));
         }
+        let remote = RemoteAsset::new(
+            asset.name.clone(),
+            asset.size,
+            sha256,
+            self.canonical_asset_url(expected_tag, &asset.name),
+        )?;
         Ok(remote)
     }
 
-    fn asset_location_matches(&self, asset: &RemoteAsset, tag: &str) -> bool {
-        let Some(remainder) = asset.download_url().strip_prefix("https://github.com/") else {
+    fn canonical_asset_url(&self, tag: &str, name: &str) -> String {
+        format!(
+            "https://github.com/{}/{}/releases/download/{tag}/{name}",
+            self.owner, self.repository
+        )
+    }
+
+    fn asset_location_matches(
+        &self,
+        asset: &ApiAsset,
+        tag: &str,
+        allow_untagged_reference: bool,
+    ) -> bool {
+        let Some(remainder) = asset
+            .browser_download_url
+            .strip_prefix("https://github.com/")
+        else {
             return false;
         };
         let segments = remainder.split('/').collect::<Vec<_>>();
@@ -399,9 +415,19 @@ impl GitHubReleaseStore {
             && segments[1].eq_ignore_ascii_case(&self.repository)
             && segments[2] == "releases"
             && segments[3] == "download"
-            && segments[4] == tag
-            && segments[5] == asset.name()
+            && (segments[4] == tag
+                || (allow_untagged_reference && is_untagged_reference(segments[4])))
+            && segments[5] == asset.name
     }
+}
+
+fn is_untagged_reference(value: &str) -> bool {
+    value.strip_prefix("untagged-").is_some_and(|hash| {
+        hash.len() == 20
+            && hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 impl ReleaseStore for GitHubReleaseStore {
@@ -676,7 +702,7 @@ impl ReleaseStore for GitHubReleaseStore {
         verified.bytes_transferred = Some(remote_digest.size);
         verified.expected_bytes = Some(local_digest.size);
         reporter.report(verified);
-        self.remote_asset(&uploaded, tag, Some(remote_digest.sha256))
+        self.remote_asset(&uploaded, tag, Some(remote_digest.sha256), true)
     }
 
     async fn download_asset(
@@ -716,7 +742,7 @@ impl ReleaseStore for GitHubReleaseStore {
         verified.bytes_transferred = Some(digest.size);
         verified.expected_bytes = Some(asset.size);
         reporter.report(verified);
-        self.remote_asset(asset, tag, Some(digest.sha256))
+        self.remote_asset(asset, tag, Some(digest.sha256), release.draft)
     }
 
     async fn publish(

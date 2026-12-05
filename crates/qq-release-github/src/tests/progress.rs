@@ -11,7 +11,7 @@ use std::{
 use hex::encode;
 use qq_release_core::{
     ProgressEvent, ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressOperation,
-    ProgressReporter, ReleaseStore, ReleaseStoreError, ReleaseVersion,
+    ProgressReporter, REQUIRED_ARTIFACTS, ReleaseStore, ReleaseStoreError, ReleaseVersion,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ use wiremock::{
     matchers::{body_bytes, header, method, path, query_param},
 };
 
-use crate::GitHubReleaseStore;
+use crate::{GitHubError, GitHubReleaseStore};
 
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -44,10 +44,14 @@ async fn store(server: &MockServer) -> GitHubReleaseStore {
 }
 
 fn api_release(assets: Vec<Value>) -> Value {
+    api_release_with_state(assets, true)
+}
+
+fn api_release_with_state(assets: Vec<Value>, draft: bool) -> Value {
     json!({
         "id": 7,
         "tag_name": "qq-v3.2.36",
-        "draft": true,
+        "draft": draft,
         "assets": assets,
     })
 }
@@ -121,7 +125,7 @@ async fn upload_uses_the_release_id_returned_when_the_draft_was_created() {
             "state": "uploaded",
             "size": bytes.len(),
             "browser_download_url": format!(
-                "https://github.com/owner/repo/releases/download/{tag}/{name}"
+                "https://github.com/owner/repo/releases/download/untagged-a5f7eb381bf7c780e6a3/{name}"
             ),
             "digest": format!("sha256:{}", encode(Sha256::digest(bytes))),
         })))
@@ -154,6 +158,10 @@ async fn upload_uses_the_release_id_returned_when_the_draft_was_created() {
 
     assert_eq!(uploaded.name(), name);
     assert_eq!(uploaded.size(), bytes.len() as u64);
+    assert_eq!(
+        uploaded.download_url(),
+        format!("https://github.com/owner/repo/releases/download/{tag}/{name}")
+    );
     server.verify().await;
 }
 
@@ -388,6 +396,48 @@ async fn upload_error_exposes_safe_http_diagnostics_and_remote_state_classificat
         "GitHub API returned HTTP 422 Unprocessable Entity while uploading a Release asset"
     );
     assert_eq!(ReleaseStoreError::request_error(&error), None);
+}
+
+#[tokio::test]
+async fn published_releases_reject_draft_untagged_asset_urls() {
+    let server = MockServer::start().await;
+    let version = ReleaseVersion::parse("3.2.36").expect("version");
+    let reporter: ProgressHandle = Arc::new(RecordingReporter::default());
+    let mut assets = REQUIRED_ARTIFACTS
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            api_asset(
+                &key.canonical_filename(&version),
+                index as u64 + 1,
+                b"package",
+            )
+        })
+        .collect::<Vec<_>>();
+    let name = assets[0]["name"].as_str().expect("asset name");
+    assets[0]["browser_download_url"] = json!(format!(
+        "https://github.com/owner/repo/releases/download/untagged-a5f7eb381bf7c780e6a3/{name}"
+    ));
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(api_release_with_state(assets, false)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/tags/qq-v3.2.36"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let error = store(&server)
+        .await
+        .inspect(&version, &reporter)
+        .await
+        .expect_err("published releases must use their immutable tag paths");
+
+    assert!(matches!(error, GitHubError::InvalidApiResponse(_)));
 }
 
 struct ReleaseShowsAssetAfterFirstRead {

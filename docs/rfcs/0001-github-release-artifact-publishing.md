@@ -251,6 +251,7 @@ pcConfig client 保持 workspace 的 reqwest feature 集合不变，并关闭 re
 - `sha256` 是对 Release 上传字节完整计算所得的 64 位小写十六进制摘要，`size` 是同一文件的字节数。
 - `source_url` 只能是去除签名参数后的规范上游地址。不得存储签名 URL 或令牌。
 - Release 内清单包含对应版本的相同资产字段，但可省略仓库级版本索引。
+- GitHub 草稿资产的 `browser_download_url` 可能使用 `untagged-<20 位小写十六进制>` 临时引用。适配器只在已确认的草稿 Release 中接受该引用，并将资产 URL 规范化为目标 `qq-v<版本>` 标签路径；不得把临时引用写入清单。已发布 Release 必须返回与目标标签匹配的下载路径。
 - Manifest 按固定字段顺序和 UTF-8 JSON 格式生成，并以换行结束，以便审阅和比较。
 
 ## 每日工作流

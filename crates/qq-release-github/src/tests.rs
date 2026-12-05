@@ -165,6 +165,14 @@ fn api_asset(name: &str, id: u64, bytes: &[u8]) -> Value {
     })
 }
 
+fn draft_api_asset(name: &str, id: u64, bytes: &[u8]) -> Value {
+    let mut asset = api_asset(name, id, bytes);
+    asset["browser_download_url"] = json!(format!(
+        "https://github.com/owner/repo/releases/download/untagged-a5f7eb381bf7c780e6a3/{name}"
+    ));
+    asset
+}
+
 fn published_assets() -> Vec<Value> {
     let release_version = version();
     let mut assets = REQUIRED_ARTIFACTS
@@ -318,6 +326,9 @@ async fn inspect_distinguishes_a_missing_release_from_an_orphan_tag() {
 #[tokio::test]
 async fn inspect_and_upload_find_draft_releases_in_the_authenticated_paginated_listing() {
     let server = MockServer::start().await;
+    let bytes = b"already uploaded package";
+    let name = "sample.deb";
+    let existing_asset = draft_api_asset(name, 19, bytes);
     Mock::given(method("GET"))
         .and(path("/repos/owner/repo/releases/tags/qq-v3.2.36"))
         .respond_with(ResponseTemplate::new(404))
@@ -329,7 +340,7 @@ async fn inspect_and_upload_find_draft_releases_in_the_authenticated_paginated_l
     mount_release_listing_page(
         &server,
         2,
-        vec![api_release("qq-v3.2.36", true, Vec::new())],
+        vec![api_release("qq-v3.2.36", true, vec![existing_asset])],
         2,
     )
     .await;
@@ -343,20 +354,20 @@ async fn inspect_and_upload_find_draft_releases_in_the_authenticated_paginated_l
         .expect("draft exists");
 
     assert_eq!(result.state(), RemoteReleaseState::Draft);
-    let bytes = b"new draft package";
-    let name = "sample.deb";
-    Mock::given(method("POST"))
-        .and(path("/repos/owner/repo/releases/7/assets"))
-        .and(query_param("name", name))
-        .and(body_bytes(bytes))
-        .respond_with(ResponseTemplate::new(201).set_body_json(api_asset(name, 19, bytes)))
-        .expect(1)
-        .mount(&server)
-        .await;
+    assert_eq!(
+        result.assets()[0].download_url(),
+        format!("https://github.com/owner/repo/releases/download/qq-v3.2.36/{name}")
+    );
     Mock::given(method("GET"))
         .and(path("/repos/owner/repo/releases/assets/19"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
         .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/releases/7/assets"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
 
@@ -366,10 +377,15 @@ async fn inspect_and_upload_find_draft_releases_in_the_authenticated_paginated_l
         .await
         .upload_asset("qq-v3.2.36", name, &source, test_reporter())
         .await
-        .expect("assets can be uploaded to a draft found in the listing");
+        .expect("an identical draft asset with an untagged URL can be resumed");
     fs::remove_file(source).expect("source file can be removed");
 
-    assert!(result.name() == name && result.size() == bytes.len() as u64);
+    assert_eq!(result.name(), name);
+    assert_eq!(result.size(), bytes.len() as u64);
+    assert_eq!(
+        result.download_url(),
+        format!("https://github.com/owner/repo/releases/download/qq-v3.2.36/{name}")
+    );
     server.verify().await;
 }
 
@@ -422,7 +438,7 @@ async fn upload_resumes_an_identical_existing_asset_without_creating_a_duplicate
         .respond_with(ResponseTemplate::new(200).set_body_json(api_release(
             "qq-v3.2.36",
             true,
-            vec![api_asset(name, 21, bytes)],
+            vec![draft_api_asset(name, 21, bytes)],
         )))
         .mount(&server)
         .await;
@@ -451,6 +467,10 @@ async fn upload_resumes_an_identical_existing_asset_without_creating_a_duplicate
     server.verify().await;
 
     assert_eq!(result.name(), name);
+    assert_eq!(
+        result.download_url(),
+        format!("https://github.com/owner/repo/releases/download/qq-v3.2.36/{name}")
+    );
     assert_eq!(
         result.sha256(),
         Some(encode(Sha256::digest(bytes)).as_str())
