@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "checked_at": "2026-12-05T18:03:50.205905679Z",
-  "status": "published",
+  "checked_at": "2026-12-06T11:59:04.464323457Z",
+  "status": "no_new_version",
   "provider_profile": {
     "id": "qq-pcconfig-doh",
     "version": 1
@@ -13,10 +13,7 @@
     "3.2.35",
     "3.2.36"
   ],
-  "published_versions": [
-    "3.2.35",
-    "3.2.36"
-  ],
+  "published_versions": [],
   "latest_published_version": "3.2.36",
-  "workflow_run": "47551321473"
+  "workflow_run": "47646588982"
 }
