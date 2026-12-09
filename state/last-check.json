@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "checked_at": "2026-12-08T14:31:05.558804748Z",
+  "checked_at": "2026-12-09T16:51:11.173808418Z",
   "status": "no_new_version",
   "provider_profile": {
     "id": "qq-pcconfig-doh",
@@ -15,5 +15,5 @@
   ],
   "published_versions": [],
   "latest_published_version": "3.2.36",
-  "workflow_run": "48082065444"
+  "workflow_run": "48353932637"
 }
