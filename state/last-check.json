@@ -1,17 +1,19 @@
 {
   "schema_version": 1,
-  "checked_at": "2026-12-10T18:18:21.836579274Z",
-  "status": "failed",
+  "checked_at": "2026-12-11T19:40:51.575724816Z",
+  "status": "no_new_version",
   "provider_profile": {
     "id": "qq-pcconfig-doh",
     "version": 1
   },
   "address_family": "ipv4",
   "used_transient_route_host": false,
-  "observed_versions": [],
+  "observed_versions": [
+    "3.2.34",
+    "3.2.35",
+    "3.2.36"
+  ],
   "published_versions": [],
   "latest_published_version": "3.2.36",
-  "workflow_run": "48614382194",
-  "failed_stage": "pcconfig_probe",
-  "error_summary": "pcConfig probe batch is incomplete or conflicting"
+  "workflow_run": "48860469239"
 }
