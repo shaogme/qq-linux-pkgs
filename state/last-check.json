@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "checked_at": "2026-12-15T23:13:14.231029749Z",
+  "checked_at": "2026-12-16T14:28:23.334872145Z",
   "status": "failed",
   "provider_profile": {
     "id": "qq-pcconfig-doh",
@@ -11,7 +11,7 @@
   "observed_versions": [],
   "published_versions": [],
   "latest_published_version": "3.2.36",
-  "workflow_run": "49671244491",
+  "workflow_run": "49819663515",
   "failed_stage": "pcconfig_probe",
   "error_summary": "pcConfig probe batch is incomplete or conflicting"
 }
