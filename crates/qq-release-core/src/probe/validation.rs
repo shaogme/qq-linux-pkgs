@@ -7,8 +7,8 @@ use idna::domain_to_ascii_strict;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    PROBE_PROFILE_ID, PROBE_PROFILE_MAX_ALTERNATE_HOSTS, PROBE_PROFILE_MAX_CANDIDATE_HOSTS,
-    PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_PROFILE_VERSION,
+    PROBE_BUDGET_VERSION, PROBE_PROFILE_ID, PROBE_PROFILE_MAX_ALTERNATE_HOSTS,
+    PROBE_PROFILE_MAX_CANDIDATE_HOSTS, PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_PROFILE_VERSION,
 };
 
 use super::{
@@ -29,7 +29,7 @@ impl ProbeEvidenceValidator {
     ) -> bool {
         if scope.provider_profile.id != PROBE_PROFILE_ID
             || scope.provider_profile.version != PROBE_PROFILE_VERSION
-            || scope.budget_version != 1
+            || scope.budget_version != PROBE_BUDGET_VERSION
             || scope.candidate_hosts.is_empty()
             || scope.candidate_hosts.len() > PROBE_PROFILE_MAX_CANDIDATE_HOSTS
             || !Self::is_canonical_hostname(&scope.official_host)
@@ -89,19 +89,36 @@ impl ProbeEvidenceValidator {
         if candidate_closure.into_iter().collect::<Vec<_>>() != scope.candidate_hosts {
             return false;
         }
-        routes.iter().all(|route| {
-            route.sources().iter().all(|source| {
-                route.addresses().contains(&source.address)
-                    && source.route_host == route.route_host()
-                    && Self::source_is_valid(source, scope.address_family, views, &views_by_key)
-            }) && route.addresses().iter().all(|address| {
-                Self::is_global_unicast(*address)
-                    && route
-                        .sources()
-                        .iter()
-                        .any(|source| source.address == *address)
+        routes.len() <= PROBE_PROFILE_MAX_CANDIDATE_HOSTS
+            && routes
+                .windows(2)
+                .all(|pair| pair[0].route_host() < pair[1].route_host())
+            && routes.iter().all(|route| {
+                Self::is_canonical_hostname(route.route_host())
+                    && scope
+                        .candidate_hosts
+                        .contains(&route.route_host().to_owned())
+                    && !route.addresses().is_empty()
+                    && route.addresses().windows(2).all(|pair| pair[0] < pair[1])
+                    && !route.sources().is_empty()
+                    && route.sources().iter().all(|source| {
+                        route.addresses().contains(&source.address)
+                            && source.route_host == route.route_host()
+                            && Self::source_is_valid(
+                                source,
+                                scope.address_family,
+                                views,
+                                &views_by_key,
+                            )
+                    })
+                    && route.addresses().iter().all(|address| {
+                        Self::is_global_unicast(*address)
+                            && route
+                                .sources()
+                                .iter()
+                                .any(|source| source.address == *address)
+                    })
             })
-        })
     }
 
     fn expected_queries(scope: &ProbeScope) -> BTreeSet<ProbeDnsQueryKey> {

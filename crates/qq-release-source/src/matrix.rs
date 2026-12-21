@@ -53,25 +53,34 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
+#[derive(Clone, Copy)]
+pub(super) enum ProbeWorkKind {
+    IpTarget,
+    RouteAssociation,
+}
+
 pub(super) enum ProbeEvent {
     Observation(Box<ProbeObservation>),
     Failure(ProbeFailure),
-    RouteFinished,
+    WorkFinished(ProbeWorkKind),
 }
 
 #[derive(Clone)]
 pub(super) struct ProbeResourceBudget {
     compressed: Arc<AtomicU64>,
     decompressed: Arc<AtomicU64>,
+    logical_requests: Arc<AtomicU64>,
+    http_attempts: Arc<AtomicU64>,
     stop_reason: Arc<Mutex<Option<ProbeStopReason>>>,
     routes: Arc<Semaphore>,
 }
 
 pub(super) struct ProbeRunOptions {
     pub(super) endpoint: Url,
-    pub(super) route_host: String,
+    pub(super) route_hosts: Vec<String>,
     pub(super) ip: IpAddr,
-    pub(super) nonce: String,
+    pub(super) nonce: Option<String>,
+    pub(super) sequences: Vec<u8>,
     pub(super) budget: ProbeResourceBudget,
     pub(super) events: mpsc::UnboundedSender<ProbeEvent>,
     pub(super) deadline: Instant,
@@ -162,6 +171,8 @@ impl ProbeResourceBudget {
         Self {
             compressed: Arc::new(AtomicU64::new(0)),
             decompressed: Arc::new(AtomicU64::new(0)),
+            logical_requests: Arc::new(AtomicU64::new(0)),
+            http_attempts: Arc::new(AtomicU64::new(0)),
             stop_reason: Arc::new(Mutex::new(None)),
             routes: Arc::new(Semaphore::new(MAX_ROUTE_CONCURRENCY)),
         }
@@ -169,6 +180,22 @@ impl ProbeResourceBudget {
 
     pub(super) async fn stop_reason(&self) -> Option<ProbeStopReason> {
         *self.stop_reason.lock().await
+    }
+
+    pub(super) fn logical_request_count(&self) -> u64 {
+        self.logical_requests.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn http_attempt_count(&self) -> u64 {
+        self.http_attempts.load(Ordering::Relaxed)
+    }
+
+    fn record_logical_request(&self) {
+        self.logical_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_http_attempt(&self) {
+        self.http_attempts.fetch_add(1, Ordering::Relaxed);
     }
 
     async fn set_stop_reason(&self, reason: ProbeStopReason) {
@@ -255,9 +282,13 @@ impl ProbeMatrix {
             }
         };
         for variant in Self::variants() {
+            if !options.sequences.contains(&variant.sequence) {
+                continue;
+            }
             if options.budget.stop_reason().await.is_some() || Instant::now() >= options.deadline {
                 return;
             }
+            options.budget.record_logical_request();
             match Self::request_variant(&client, &options, variant).await {
                 Ok(observation) => {
                     let _ = options
@@ -326,8 +357,10 @@ impl ProbeMatrix {
             }
             let mut url = options.endpoint.clone();
             if variant.use_nonce {
-                url.query_pairs_mut()
-                    .append_pair("pcconfig_probe", &options.nonce);
+                url.query_pairs_mut().append_pair(
+                    "pcconfig_probe",
+                    options.nonce.as_deref().unwrap_or_default(),
+                );
             }
             let mut request = client
                 .get(url)
@@ -335,6 +368,7 @@ impl ProbeMatrix {
             if variant.cache_mode == ProbeCacheMode::NoCache {
                 request = request.header(CACHE_CONTROL, "no-cache");
             }
+            options.budget.record_http_attempt();
             match request.send().await {
                 Ok(response) if response.status() == StatusCode::OK => {
                     match Self::decode_response(response, options, variant).await {
@@ -546,15 +580,19 @@ impl ProbeMatrix {
             headers: Self::filtered_headers(&headers),
         };
         let observation_id =
-            ProbeObservation::stable_id(&options.route_host, options.ip, variant.sequence);
+            ProbeObservation::stable_id(&options.route_hosts, options.ip, variant.sequence);
         Ok(ProbeObservation::new(ProbeObservationData {
             observation_id,
-            route_host: options.route_host.clone(),
+            route_hosts: options.route_hosts.clone(),
             connected_ip: options.ip,
             matrix_sequence: variant.sequence,
             accept_encoding: variant.accept_encoding.to_owned(),
             cache_mode: variant.cache_mode,
-            nonce: variant.use_nonce.then(|| options.nonce.clone()),
+            nonce: if variant.use_nonce {
+                options.nonce.clone()
+            } else {
+                None
+            },
             http_status: 200,
             content_encoding: response_metadata.raw_encoding,
             compressed_bytes: response_metadata.compressed_size,
@@ -671,7 +709,7 @@ impl ProbeMatrix {
         let _ = options
             .events
             .send(ProbeEvent::Failure(ProbeFailure::new(ProbeFailureData {
-                route_host: options.route_host.clone(),
+                route_hosts: options.route_hosts.clone(),
                 connected_ip: Some(options.ip),
                 matrix_sequence,
                 stage: failure.stage,

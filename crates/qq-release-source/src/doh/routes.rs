@@ -5,9 +5,10 @@ use std::{
 
 use idna::domain_to_ascii_strict;
 use qq_release_core::{
-    PROBE_PROFILE_ID, PROBE_PROFILE_MAX_ALTERNATE_HOSTS, PROBE_PROFILE_ROUTE_HOST_SEEDS,
-    PROBE_PROFILE_VERSION, ProbeAddressFamily, ProbeDnsQueryKey, ProbeDnsSourceLink, ProbeDnsView,
-    ProbeProviderProfile, ProbeRouteInput, ProbeRouteSource, ProbeScope, ProbeStopReason,
+    PROBE_BUDGET_VERSION, PROBE_PROFILE_ID, PROBE_PROFILE_MAX_ALTERNATE_HOSTS,
+    PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_PROFILE_VERSION, ProbeAddressFamily, ProbeDnsQueryKey,
+    ProbeDnsSourceLink, ProbeDnsView, ProbeProviderProfile, ProbeRouteInput, ProbeRouteSource,
+    ProbeScope, ProbeStopReason,
 };
 
 use super::{DohError, DohResolution, provider::DohProvider};
@@ -86,7 +87,7 @@ impl DohRoutes {
                 version: PROBE_PROFILE_VERSION,
             },
             address_family,
-            budget_version: 1,
+            budget_version: PROBE_BUDGET_VERSION,
             official_host: official_host.to_owned(),
             route_host_input_count,
             candidate_hosts: candidates.iter().cloned().collect(),

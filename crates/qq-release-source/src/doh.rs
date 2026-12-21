@@ -847,23 +847,45 @@ impl DohResolver {
 pub(super) struct TestDohResponder {
     ipv4: Option<Ipv4Addr>,
     ipv6: Option<Ipv6Addr>,
+    ipv4_by_host: BTreeMap<String, Ipv4Addr>,
+    omit_seed_addresses: bool,
 }
 
 #[cfg(test)]
 impl TestDohResponder {
     pub(super) fn with_addresses(ipv4: Option<Ipv4Addr>, ipv6: Option<Ipv6Addr>) -> Self {
-        Self { ipv4, ipv6 }
+        Self {
+            ipv4,
+            ipv6,
+            ipv4_by_host: BTreeMap::new(),
+            omit_seed_addresses: true,
+        }
+    }
+
+    pub(super) fn with_host_addresses(ipv4_by_host: BTreeMap<String, Ipv4Addr>) -> Self {
+        Self {
+            ipv4: None,
+            ipv6: None,
+            ipv4_by_host,
+            omit_seed_addresses: false,
+        }
     }
 }
 
 #[cfg(test)]
 impl Respond for TestDohResponder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        let Some(body) = DnsWire::test_reply(
+        let empty_answer_names = if self.omit_seed_addresses {
+            &PROBE_PROFILE_ROUTE_HOST_SEEDS[..]
+        } else {
+            &[]
+        };
+        let Some(body) = DnsWire::test_reply_for_hosts(
             &request.body,
+            &self.ipv4_by_host,
             self.ipv4,
             self.ipv6,
-            &PROBE_PROFILE_ROUTE_HOST_SEEDS,
+            empty_answer_names,
         ) else {
             return ResponseTemplate::new(400);
         };

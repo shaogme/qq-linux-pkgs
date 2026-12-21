@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     time::Duration,
 };
@@ -7,11 +7,12 @@ use std::{
 use getrandom::fill;
 use hex::encode;
 use qq_release_core::{
-    PC_CONFIG_HOST, PROBE_PROFILE_MAX_ALTERNATE_HOSTS, PROBE_PROFILE_ROUTE_HOST_SEEDS,
-    ProbeAddressFamily, ProbeBatch, ProbeDiagnostic, ProbeDnsView, ProbeErrorKind, ProbeFailure,
-    ProbeObservation, ProbeRoute, ProbeRouteInput, ProbeScope, ProbeStopReason,
-    ProgressEventFactory, ProgressEventKind, ProgressFailureKind, ProgressHandle,
-    ProgressOperation, ProgressPhase,
+    PC_CONFIG_HOST, PROBE_MAX_IPS, PROBE_MAX_LOGICAL_HTTP_REQUESTS, PROBE_MAX_ROUTE_ASSOCIATIONS,
+    PROBE_NONCE_VARIANTS_PER_ASSOCIATION, PROBE_PROFILE_MAX_ALTERNATE_HOSTS,
+    PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_SHARED_MATRIX_VARIANTS, ProbeAddressFamily, ProbeBatch,
+    ProbeDiagnostic, ProbeDnsView, ProbeErrorKind, ProbeFailure, ProbeObservation, ProbeRoute,
+    ProbeRouteInput, ProbeScope, ProbeStopReason, ProgressEventFactory, ProgressEventKind,
+    ProgressFailureKind, ProgressHandle, ProgressOperation, ProgressPhase,
 };
 use reqwest::Url;
 use tokio::{
@@ -24,12 +25,9 @@ use tokio::{
 use crate::{
     SourceError,
     doh::{DohDiscoveryOptions, DohResolution, DohResolver},
-    matrix::{ProbeEvent, ProbeMatrix, ProbeResourceBudget, ProbeRunOptions},
+    matrix::{ProbeEvent, ProbeMatrix, ProbeResourceBudget, ProbeRunOptions, ProbeWorkKind},
 };
 
-const MAX_ROUTE_IPS: usize = 16;
-const MAX_CONNECTION_ROUTES: usize = 32;
-const MAX_LOGICAL_REQUESTS: usize = 288;
 const PROBE_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct EdgeConfigDiscovery {
@@ -38,10 +36,33 @@ pub(super) struct EdgeConfigDiscovery {
     allow_non_global_addresses: bool,
 }
 
-struct ConnectionRoute {
+struct IpProbeTarget {
+    ip: IpAddr,
+    route_hosts: Vec<String>,
+}
+
+struct AssociationProbeTarget {
     route_host: String,
     ip: IpAddr,
     nonce: String,
+}
+
+struct ProbePlan {
+    ip_targets: Vec<IpProbeTarget>,
+    associations: Vec<AssociationProbeTarget>,
+    logical_request_count: usize,
+}
+
+struct MatrixProgress {
+    completed_ip_targets: usize,
+    total_ip_targets: usize,
+    completed_associations: usize,
+    total_associations: usize,
+    planned_logical_requests: usize,
+    logical_requests: u64,
+    http_attempts: u64,
+    observations: usize,
+    failures: usize,
 }
 
 struct ProbeRunEvidence {
@@ -121,93 +142,91 @@ impl EdgeConfigDiscovery {
             reporter.report(skipped);
             return Ok(dns_batch);
         }
-        let unique_ips = evidence
-            .routes
-            .iter()
-            .flat_map(|route| route.addresses().iter().copied())
-            .collect::<BTreeSet<_>>();
-        let connection_count = evidence
-            .routes
-            .iter()
-            .map(|route| route.addresses().len())
-            .sum::<usize>();
-        if unique_ips.len() > MAX_ROUTE_IPS {
-            let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
-            summary.operation = Some(ProgressOperation::HttpProbe);
-            summary.complete = Some(false);
-            summary.completed_connection_routes = Some(0);
-            summary.total_connection_routes = Some(connection_count as u64);
-            summary.observation_count = Some(0);
-            summary.failure_count = Some(evidence.failures.len() as u64);
-            summary.stop_reason = Some(ProbeStopReason::IpBudget);
-            reporter.report(summary);
-            return Ok(evidence.batch(Vec::new(), Some(ProbeStopReason::IpBudget)));
-        }
-        if connection_count > MAX_CONNECTION_ROUTES {
-            let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
-            summary.operation = Some(ProgressOperation::HttpProbe);
-            summary.complete = Some(false);
-            summary.completed_connection_routes = Some(0);
-            summary.total_connection_routes = Some(connection_count as u64);
-            summary.observation_count = Some(0);
-            summary.failure_count = Some(evidence.failures.len() as u64);
-            summary.stop_reason = Some(ProbeStopReason::ConnectionRouteBudget);
-            reporter.report(summary);
-            return Ok(evidence.batch(Vec::new(), Some(ProbeStopReason::ConnectionRouteBudget)));
-        }
-        if connection_count.saturating_mul(9) > MAX_LOGICAL_REQUESTS {
-            let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
-            summary.operation = Some(ProgressOperation::HttpProbe);
-            summary.complete = Some(false);
-            summary.completed_connection_routes = Some(0);
-            summary.total_connection_routes = Some(connection_count as u64);
-            summary.observation_count = Some(0);
-            summary.failure_count = Some(evidence.failures.len() as u64);
-            summary.stop_reason = Some(ProbeStopReason::LogicalRequestBudget);
-            reporter.report(summary);
-            return Ok(evidence.batch(Vec::new(), Some(ProbeStopReason::LogicalRequestBudget)));
-        }
-        let connections = match Self::connection_routes(&evidence.routes) {
-            Ok(connections) => connections,
-            Err(()) => {
-                let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
-                summary.operation = Some(ProgressOperation::HttpProbe);
-                summary.complete = Some(false);
-                summary.completed_connection_routes = Some(0);
-                summary.total_connection_routes = Some(connection_count as u64);
-                summary.observation_count = Some(0);
-                summary.failure_count = Some(evidence.failures.len() as u64);
-                summary.stop_reason = Some(ProbeStopReason::RandomGeneration);
-                reporter.report(summary);
-                return Ok(evidence.batch(Vec::new(), Some(ProbeStopReason::RandomGeneration)));
+        let plan = match Self::request_plan(&evidence.routes) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                let total_ip_targets = Self::unique_ip_count(&evidence.routes);
+                let total_associations = Self::route_association_count(&evidence.routes);
+                Self::report_matrix_summary(
+                    reporter,
+                    MatrixProgress {
+                        completed_ip_targets: 0,
+                        total_ip_targets,
+                        completed_associations: 0,
+                        total_associations,
+                        planned_logical_requests: total_ip_targets
+                            .saturating_mul(PROBE_SHARED_MATRIX_VARIANTS)
+                            .saturating_add(
+                                total_associations
+                                    .saturating_mul(PROBE_NONCE_VARIANTS_PER_ASSOCIATION),
+                            ),
+                        logical_requests: 0,
+                        http_attempts: 0,
+                        observations: 0,
+                        failures: evidence.failures.len(),
+                    },
+                    Some(reason),
+                );
+                return Ok(evidence.batch(Vec::new(), Some(reason)));
             }
         };
         let budget = ProbeResourceBudget::new();
         let mut matrix_started = ProgressEventFactory::event(ProgressEventKind::MatrixStarted);
         matrix_started.operation = Some(ProgressOperation::HttpProbe);
-        matrix_started.total_connection_routes = Some(connection_count as u64);
+        matrix_started.total_ip_targets = Some(plan.ip_targets.len() as u64);
+        matrix_started.total_route_associations = Some(plan.associations.len() as u64);
+        matrix_started.planned_logical_request_count = Some(plan.logical_request_count as u64);
         reporter.report(matrix_started);
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         let mut tasks = JoinSet::new();
-        for connection in connections {
+        for target in &plan.ip_targets {
             let event_sender = event_sender.clone();
             let finished_sender = event_sender.clone();
             let resource_budget = budget.clone();
             let endpoint = self.pc_config_url.clone();
             let route_reporter = reporter.clone();
+            let ip = target.ip;
+            let route_hosts = target.route_hosts.clone();
             tasks.spawn(async move {
                 ProbeMatrix::run(ProbeRunOptions {
                     endpoint,
-                    route_host: connection.route_host,
-                    ip: connection.ip,
-                    nonce: connection.nonce,
+                    route_hosts,
+                    ip,
+                    nonce: None,
+                    sequences: (1..=PROBE_SHARED_MATRIX_VARIANTS as u8).collect(),
                     budget: resource_budget,
                     events: event_sender,
                     deadline,
                     reporter: route_reporter,
                 })
                 .await;
-                let _ = finished_sender.send(ProbeEvent::RouteFinished);
+                let _ = finished_sender.send(ProbeEvent::WorkFinished(ProbeWorkKind::IpTarget));
+            });
+        }
+        for association in &plan.associations {
+            let event_sender = event_sender.clone();
+            let finished_sender = event_sender.clone();
+            let resource_budget = budget.clone();
+            let endpoint = self.pc_config_url.clone();
+            let route_reporter = reporter.clone();
+            let ip = association.ip;
+            let route_hosts = vec![association.route_host.clone()];
+            let nonce = association.nonce.clone();
+            tasks.spawn(async move {
+                ProbeMatrix::run(ProbeRunOptions {
+                    endpoint,
+                    route_hosts,
+                    ip,
+                    nonce: Some(nonce),
+                    sequences: vec![9],
+                    budget: resource_budget,
+                    events: event_sender,
+                    deadline,
+                    reporter: route_reporter,
+                })
+                .await;
+                let _ =
+                    finished_sender.send(ProbeEvent::WorkFinished(ProbeWorkKind::RouteAssociation));
             });
         }
         drop(event_sender);
@@ -215,8 +234,14 @@ impl EdgeConfigDiscovery {
         let mut observations = Vec::new();
         let mut failures = evidence.failures.clone();
         let mut stop_reason = evidence.stop_reason;
-        let mut completed_routes = 0;
-        let mut next_route_threshold = (connection_count as u64).div_ceil(4).max(1);
+        let mut completed_ip_targets = 0;
+        let mut completed_associations = 0;
+        let total_work = plan
+            .ip_targets
+            .len()
+            .saturating_add(plan.associations.len());
+        let mut completed_work = 0;
+        let mut next_work_threshold = (total_work as u64).div_ceil(4).max(1);
         let mut ticker = interval_at(
             Instant::now() + Duration::from_secs(10),
             Duration::from_secs(10),
@@ -224,16 +249,23 @@ impl EdgeConfigDiscovery {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let deadline_timer = sleep_until(deadline);
         pin!(deadline_timer);
-        while completed_routes < connection_count {
+        while completed_work < total_work {
             let incoming = select! {
                 event = event_receiver.recv() => Some(event),
                 _ = ticker.tick() => {
                     Self::report_matrix_progress(
                         reporter,
-                        completed_routes,
-                        connection_count,
-                        observations.len(),
-                        failures.len(),
+                        MatrixProgress {
+                            completed_ip_targets,
+                            total_ip_targets: plan.ip_targets.len(),
+                            completed_associations,
+                            total_associations: plan.associations.len(),
+                            planned_logical_requests: plan.logical_request_count,
+                            logical_requests: budget.logical_request_count(),
+                            http_attempts: budget.http_attempt_count(),
+                            observations: observations.len(),
+                            failures: failures.len(),
+                        },
                     );
                     continue;
                 }
@@ -248,18 +280,29 @@ impl EdgeConfigDiscovery {
                     Self::report_route_failure(reporter, &failure);
                     failures.push(failure);
                 }
-                Some(Some(ProbeEvent::RouteFinished)) => {
-                    completed_routes += 1;
-                    if completed_routes as u64 >= next_route_threshold {
+                Some(Some(ProbeEvent::WorkFinished(kind))) => {
+                    match kind {
+                        ProbeWorkKind::IpTarget => completed_ip_targets += 1,
+                        ProbeWorkKind::RouteAssociation => completed_associations += 1,
+                    }
+                    completed_work += 1;
+                    if completed_work as u64 >= next_work_threshold {
                         Self::report_matrix_progress(
                             reporter,
-                            completed_routes,
-                            connection_count,
-                            observations.len(),
-                            failures.len(),
+                            MatrixProgress {
+                                completed_ip_targets,
+                                total_ip_targets: plan.ip_targets.len(),
+                                completed_associations,
+                                total_associations: plan.associations.len(),
+                                planned_logical_requests: plan.logical_request_count,
+                                logical_requests: budget.logical_request_count(),
+                                http_attempts: budget.http_attempt_count(),
+                                observations: observations.len(),
+                                failures: failures.len(),
+                            },
                         );
-                        next_route_threshold = next_route_threshold
-                            .saturating_add((connection_count as u64).div_ceil(4).max(1));
+                        next_work_threshold = next_work_threshold
+                            .saturating_add((total_work as u64).div_ceil(4).max(1));
                     }
                 }
                 Some(None) => break,
@@ -281,41 +324,73 @@ impl EdgeConfigDiscovery {
                     Self::report_route_failure(reporter, &failure);
                     failures.push(failure);
                 }
-                ProbeEvent::RouteFinished => completed_routes += 1,
+                ProbeEvent::WorkFinished(kind) => match kind {
+                    ProbeWorkKind::IpTarget => completed_ip_targets += 1,
+                    ProbeWorkKind::RouteAssociation => completed_associations += 1,
+                },
             }
         }
         if stop_reason.is_none() {
             stop_reason = budget.stop_reason().await;
         }
-        let mut matrix_summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
-        matrix_summary.operation = Some(ProgressOperation::HttpProbe);
-        matrix_summary.complete = Some(
-            completed_routes == connection_count && stop_reason.is_none() && failures.is_empty(),
+        Self::report_matrix_summary(
+            reporter,
+            MatrixProgress {
+                completed_ip_targets,
+                total_ip_targets: plan.ip_targets.len(),
+                completed_associations,
+                total_associations: plan.associations.len(),
+                planned_logical_requests: plan.logical_request_count,
+                logical_requests: budget.logical_request_count(),
+                http_attempts: budget.http_attempt_count(),
+                observations: observations.len(),
+                failures: failures.len(),
+            },
+            stop_reason,
         );
-        matrix_summary.completed_connection_routes = Some(completed_routes as u64);
-        matrix_summary.total_connection_routes = Some(connection_count as u64);
-        matrix_summary.observation_count = Some(observations.len() as u64);
-        matrix_summary.failure_count = Some(failures.len() as u64);
-        matrix_summary.stop_reason = stop_reason;
-        reporter.report(matrix_summary);
         observations.sort_by(|left, right| left.observation_id().cmp(right.observation_id()));
         Ok(evidence.batch_with_failures(observations, failures, stop_reason))
     }
 
-    fn report_matrix_progress(
-        reporter: &ProgressHandle,
-        completed_routes: usize,
-        total_routes: usize,
-        observations: usize,
-        failures: usize,
-    ) {
+    fn report_matrix_progress(reporter: &ProgressHandle, metrics: MatrixProgress) {
         let mut progress = ProgressEventFactory::event(ProgressEventKind::MatrixProgress);
         progress.operation = Some(ProgressOperation::HttpProbe);
-        progress.completed_connection_routes = Some(completed_routes as u64);
-        progress.total_connection_routes = Some(total_routes as u64);
-        progress.observation_count = Some(observations as u64);
-        progress.failure_count = Some(failures as u64);
+        progress.completed_ip_targets = Some(metrics.completed_ip_targets as u64);
+        progress.total_ip_targets = Some(metrics.total_ip_targets as u64);
+        progress.completed_route_associations = Some(metrics.completed_associations as u64);
+        progress.total_route_associations = Some(metrics.total_associations as u64);
+        progress.planned_logical_request_count = Some(metrics.planned_logical_requests as u64);
+        progress.logical_request_count = Some(metrics.logical_requests);
+        progress.http_attempt_count = Some(metrics.http_attempts);
+        progress.observation_count = Some(metrics.observations as u64);
+        progress.failure_count = Some(metrics.failures as u64);
         reporter.report(progress);
+    }
+
+    fn report_matrix_summary(
+        reporter: &ProgressHandle,
+        metrics: MatrixProgress,
+        stop_reason: Option<ProbeStopReason>,
+    ) {
+        let mut summary = ProgressEventFactory::event(ProgressEventKind::MatrixSummary);
+        summary.operation = Some(ProgressOperation::HttpProbe);
+        summary.complete = Some(
+            metrics.completed_ip_targets == metrics.total_ip_targets
+                && metrics.completed_associations == metrics.total_associations
+                && stop_reason.is_none()
+                && metrics.failures == 0,
+        );
+        summary.completed_ip_targets = Some(metrics.completed_ip_targets as u64);
+        summary.total_ip_targets = Some(metrics.total_ip_targets as u64);
+        summary.completed_route_associations = Some(metrics.completed_associations as u64);
+        summary.total_route_associations = Some(metrics.total_associations as u64);
+        summary.planned_logical_request_count = Some(metrics.planned_logical_requests as u64);
+        summary.logical_request_count = Some(metrics.logical_requests);
+        summary.http_attempt_count = Some(metrics.http_attempts);
+        summary.observation_count = Some(metrics.observations as u64);
+        summary.failure_count = Some(metrics.failures as u64);
+        summary.stop_reason = stop_reason;
+        reporter.report(summary);
     }
 
     fn report_route_failure(reporter: &ProgressHandle, failure: &ProbeFailure) {
@@ -358,27 +433,87 @@ impl EdgeConfigDiscovery {
         Ok(canonical.into_iter().collect())
     }
 
-    fn connection_routes(routes: &[ProbeRoute]) -> Result<Vec<ConnectionRoute>, ()> {
-        let mut connections = Vec::new();
-        let mut nonces = HashSet::new();
+    fn request_plan(routes: &[ProbeRoute]) -> Result<ProbePlan, ProbeStopReason> {
+        let route_association_count = routes
+            .iter()
+            .try_fold(0_usize, |total, route| {
+                total.checked_add(route.addresses().len())
+            })
+            .ok_or(ProbeStopReason::RouteAssociationBudget)?;
+        let mut route_hosts_by_ip = BTreeMap::<IpAddr, BTreeSet<String>>::new();
+        for route in routes {
+            for ip in route.addresses() {
+                route_hosts_by_ip
+                    .entry(*ip)
+                    .or_default()
+                    .insert(route.route_host().to_owned());
+            }
+        }
+        if route_hosts_by_ip.len() > PROBE_MAX_IPS {
+            return Err(ProbeStopReason::IpBudget);
+        }
+        if route_association_count > PROBE_MAX_ROUTE_ASSOCIATIONS {
+            return Err(ProbeStopReason::RouteAssociationBudget);
+        }
+        let shared_requests = route_hosts_by_ip
+            .len()
+            .checked_mul(PROBE_SHARED_MATRIX_VARIANTS)
+            .ok_or(ProbeStopReason::LogicalRequestBudget)?;
+        let nonce_requests = route_association_count
+            .checked_mul(PROBE_NONCE_VARIANTS_PER_ASSOCIATION)
+            .ok_or(ProbeStopReason::LogicalRequestBudget)?;
+        let logical_request_count = shared_requests
+            .checked_add(nonce_requests)
+            .ok_or(ProbeStopReason::LogicalRequestBudget)?;
+        if logical_request_count > PROBE_MAX_LOGICAL_HTTP_REQUESTS {
+            return Err(ProbeStopReason::LogicalRequestBudget);
+        }
+
+        let ip_targets = route_hosts_by_ip
+            .iter()
+            .map(|(ip, hosts)| IpProbeTarget {
+                ip: *ip,
+                route_hosts: hosts.iter().cloned().collect(),
+            })
+            .collect::<Vec<_>>();
+        let mut associations = Vec::with_capacity(route_association_count);
+        let mut nonces = BTreeSet::new();
         for route in routes {
             for ip in route.addresses() {
                 let nonce = loop {
                     let mut bytes = [0_u8; 16];
-                    fill(&mut bytes).map_err(|_| ())?;
+                    fill(&mut bytes).map_err(|_| ProbeStopReason::RandomGeneration)?;
                     let nonce = encode(bytes);
                     if nonces.insert(nonce.clone()) {
                         break nonce;
                     }
                 };
-                connections.push(ConnectionRoute {
+                associations.push(AssociationProbeTarget {
                     route_host: route.route_host().to_owned(),
                     ip: *ip,
                     nonce,
                 });
             }
         }
-        Ok(connections)
+        Ok(ProbePlan {
+            ip_targets,
+            associations,
+            logical_request_count,
+        })
+    }
+
+    fn unique_ip_count(routes: &[ProbeRoute]) -> usize {
+        routes
+            .iter()
+            .flat_map(|route| route.addresses().iter().copied())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    fn route_association_count(routes: &[ProbeRoute]) -> usize {
+        routes.iter().fold(0_usize, |total, route| {
+            total.saturating_add(route.addresses().len())
+        })
     }
 }
 
@@ -421,6 +556,93 @@ impl ProbeRunEvidence {
             self.views.clone(),
             self.diagnostics.clone(),
         );
-        batch
+        batch.with_dns_stop_reason(self.stop_reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeSet,
+        net::{IpAddr, Ipv4Addr},
+    };
+
+    use qq_release_core::{ProbeRoute, ProbeStopReason};
+
+    use super::EdgeConfigDiscovery;
+
+    fn address(index: usize) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(8, 8, 1, index as u8))
+    }
+
+    #[test]
+    fn maximum_ip_and_association_plan_has_four_hundred_logical_requests() {
+        let addresses = (1..=16).map(address).collect::<Vec<_>>();
+        let routes = (0..17)
+            .map(|index| {
+                ProbeRoute::new(format!("route-{index}.test"), addresses.clone(), Vec::new())
+            })
+            .collect::<Vec<_>>();
+
+        let plan = EdgeConfigDiscovery::request_plan(&routes).expect("maximum plan is valid");
+
+        assert_eq!(plan.ip_targets.len(), 16);
+        assert_eq!(plan.associations.len(), 272);
+        assert_eq!(plan.logical_request_count, 400);
+        let nonces = plan
+            .associations
+            .iter()
+            .map(|association| association.nonce.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(nonces.len(), 272);
+        assert!(nonces.iter().all(|nonce| {
+            nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }));
+    }
+
+    #[test]
+    fn fifty_six_associations_with_sixteen_ips_plan_one_hundred_eighty_four_requests() {
+        let routes = (0..16)
+            .map(|route_index| {
+                let address_count = if route_index < 8 { 4 } else { 3 };
+                let addresses = (0..address_count)
+                    .map(|offset| address((route_index * 3 + offset) % 16 + 1))
+                    .collect();
+                ProbeRoute::new(format!("route-{route_index}.test"), addresses, Vec::new())
+            })
+            .collect::<Vec<_>>();
+
+        let plan = EdgeConfigDiscovery::request_plan(&routes).expect("regression plan is valid");
+
+        assert_eq!(plan.ip_targets.len(), 16);
+        assert_eq!(plan.associations.len(), 56);
+        assert_eq!(plan.logical_request_count, 184);
+    }
+
+    #[test]
+    fn request_plan_rejects_budget_overages_before_work_is_created() {
+        let too_many_ips = vec![ProbeRoute::new(
+            "route.test".to_owned(),
+            (1..=17).map(address).collect(),
+            Vec::new(),
+        )];
+        assert_eq!(
+            EdgeConfigDiscovery::request_plan(&too_many_ips).err(),
+            Some(ProbeStopReason::IpBudget)
+        );
+
+        let addresses = (1..=16).map(address).collect::<Vec<_>>();
+        let too_many_associations = (0..18)
+            .map(|index| {
+                ProbeRoute::new(format!("route-{index}.test"), addresses.clone(), Vec::new())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            EdgeConfigDiscovery::request_plan(&too_many_associations).err(),
+            Some(ProbeStopReason::RouteAssociationBudget)
+        );
     }
 }

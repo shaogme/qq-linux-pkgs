@@ -769,7 +769,7 @@ impl From<io::Error> for SourceError {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeMap, BTreeSet},
         env::temp_dir,
         fs::remove_file,
         io::ErrorKind,
@@ -799,8 +799,8 @@ mod tests {
 
     use qq_release_core::{
         DiscoveredArtifact, PROBE_PROFILE_ROUTE_HOST_SEEDS, PackageFormat, ProbeAddressFamily,
-        ProgressEvent, ProgressEventKind, ProgressHandle, ProgressOperation, ProgressReporter,
-        REQUIRED_ARTIFACTS, UpstreamSource,
+        ProbeStopReason, ProgressEvent, ProgressEventKind, ProgressHandle, ProgressOperation,
+        ProgressReporter, REQUIRED_ARTIFACTS, UpstreamSource,
     };
 
     use super::{SourceEndpoints, SourceError, TencentSource};
@@ -1080,9 +1080,16 @@ mod tests {
             .expect("matrix summary event");
         assert_eq!(matrix_summary.complete, Some(true));
         assert_eq!(
-            matrix_summary.completed_connection_routes,
-            matrix_summary.total_connection_routes
+            matrix_summary.completed_ip_targets,
+            matrix_summary.total_ip_targets
         );
+        assert_eq!(
+            matrix_summary.completed_route_associations,
+            matrix_summary.total_route_associations
+        );
+        assert_eq!(matrix_summary.planned_logical_request_count, Some(9));
+        assert_eq!(matrix_summary.logical_request_count, Some(9));
+        assert_eq!(matrix_summary.http_attempt_count, Some(10));
         let retry = events
             .iter()
             .find(|event| {
@@ -1110,37 +1117,51 @@ mod tests {
                 .count(),
             10
         );
-        let expected = [
-            ("identity", None),
-            ("identity", None),
-            ("identity", Some("no-cache")),
-            ("gzip", None),
-            ("gzip", Some("no-cache")),
-            ("br", None),
-            ("br", Some("no-cache")),
-            ("gzip, deflate, br", None),
-            ("gzip, deflate, br", Some("no-cache")),
-            ("identity", Some("no-cache")),
-        ];
-        for (request, (accept_encoding, cache_control)) in requests.iter().zip(expected) {
-            assert_eq!(
-                request.headers.get("accept-encoding").unwrap(),
-                accept_encoding
-            );
-            assert_eq!(
-                request
-                    .headers
-                    .get("cache-control")
-                    .and_then(|value| value.to_str().ok()),
-                cache_control
-            );
-        }
-        assert!(
-            requests[..9]
-                .iter()
-                .all(|request| request.url.query().is_none())
+        let request_variants = requests
+            .iter()
+            .filter(|request| request.url.query().is_none())
+            .map(|request| {
+                (
+                    request
+                        .headers
+                        .get("accept-encoding")
+                        .and_then(|value| value.to_str().ok())
+                        .expect("accept encoding header")
+                        .to_owned(),
+                    request
+                        .headers
+                        .get("cache-control")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(request_variants.len(), 8);
+        assert_eq!(
+            request_variants,
+            BTreeSet::from([
+                ("identity".to_owned(), None),
+                ("identity".to_owned(), Some("no-cache".to_owned())),
+                ("gzip".to_owned(), None),
+                ("gzip".to_owned(), Some("no-cache".to_owned())),
+                ("br".to_owned(), None),
+                ("br".to_owned(), Some("no-cache".to_owned())),
+                ("gzip, deflate, br".to_owned(), None),
+                ("gzip, deflate, br".to_owned(), Some("no-cache".to_owned()),),
+            ])
         );
-        let nonce_parameters = requests[9].url.query_pairs().collect::<Vec<_>>();
+        let nonce_request = requests
+            .iter()
+            .find(|request| request.url.query().is_some())
+            .expect("nonce request");
+        assert!(
+            requests
+                .iter()
+                .filter(|request| request.url.query().is_some())
+                .count()
+                == 1
+        );
+        let nonce_parameters = nonce_request.url.query_pairs().collect::<Vec<_>>();
         assert_eq!(nonce_parameters.len(), 1);
         assert_eq!(nonce_parameters[0].0, "pcconfig_probe");
         assert_eq!(nonce_parameters[0].1.len(), 32);
@@ -1306,6 +1327,7 @@ mod tests {
             .and(header("accept-encoding", "br"))
             .and(header("cache-control", "no-cache"))
             .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1377,8 +1399,31 @@ mod tests {
 
         assert!(batch.is_complete());
         assert_eq!(batch.routes().len(), 2);
-        assert_eq!(batch.observations().len(), 18);
+        assert_eq!(batch.observations().len(), 10);
+        assert!(
+            batch
+                .routes()
+                .iter()
+                .all(|route| route.sources().len() == 4)
+        );
         assert_eq!(batch.routes()[0].route_host(), "edge.test");
+        let mut expected_route_hosts = batch
+            .routes()
+            .iter()
+            .map(|route| route.route_host().to_owned())
+            .collect::<Vec<_>>();
+        expected_route_hosts.sort();
+        let shared_observations = batch
+            .observations()
+            .iter()
+            .filter(|observation| observation.matrix_sequence() <= 8)
+            .collect::<Vec<_>>();
+        assert_eq!(shared_observations.len(), 8);
+        assert!(
+            shared_observations
+                .iter()
+                .all(|observation| observation.route_hosts() == expected_route_hosts)
+        );
         let nonces = batch
             .observations()
             .iter()
@@ -1386,6 +1431,179 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(nonces.len(), 2);
         assert!(nonces.iter().all(|nonce| nonce.len() == 32));
+        let requests = server.received_requests().await.expect("request history");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/pc-config")
+                .count(),
+            10
+        );
+    }
+
+    #[tokio::test]
+    async fn distinct_ips_each_receive_their_own_shared_eight_variant_matrix() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/dns-query"))
+            .respond_with(TestDohResponder::with_host_addresses(BTreeMap::from([
+                ("edge.test".to_owned(), Ipv4Addr::new(1, 1, 1, 1)),
+                (
+                    PROBE_PROFILE_ROUTE_HOST_SEEDS[0].to_owned(),
+                    Ipv4Addr::new(8, 8, 8, 8),
+                ),
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pc-config"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(CAPTURED_CONFIG, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let source = source_for(&server);
+
+        let batch = source
+            .probe_configs(
+                &["edge.test".to_owned()],
+                ProbeAddressFamily::Ipv4,
+                test_reporter(),
+            )
+            .await
+            .expect("probe batch");
+
+        assert!(batch.is_complete());
+        assert_eq!(batch.observations().len(), 18);
+        let mut sequences_by_ip = BTreeMap::<_, BTreeSet<_>>::new();
+        for observation in batch
+            .observations()
+            .iter()
+            .filter(|observation| observation.matrix_sequence() <= 8)
+        {
+            sequences_by_ip
+                .entry(observation.connected_ip())
+                .or_default()
+                .insert(observation.matrix_sequence());
+        }
+        assert_eq!(sequences_by_ip.len(), 2);
+        assert!(
+            sequences_by_ip
+                .values()
+                .all(|sequences| { sequences == &(1..=8).collect::<BTreeSet<_>>() })
+        );
+        let requests = server.received_requests().await.expect("request history");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/pc-config")
+                .count(),
+            18
+        );
+    }
+
+    #[tokio::test]
+    async fn ip_budget_overage_keeps_dns_evidence_and_starts_no_http_requests() {
+        let server = MockServer::start().await;
+        let mut addresses = BTreeMap::from([
+            ("pcconfig.test".to_owned(), Ipv4Addr::new(1, 1, 0, 1)),
+            (
+                PROBE_PROFILE_ROUTE_HOST_SEEDS[0].to_owned(),
+                Ipv4Addr::new(1, 1, 0, 2),
+            ),
+        ]);
+        let route_hosts = (0..15)
+            .map(|index| {
+                let host = format!("edge-{index}.test");
+                addresses.insert(host.clone(), Ipv4Addr::new(1, 1, 0, index as u8 + 3));
+                host
+            })
+            .collect::<Vec<_>>();
+        Mock::given(method("POST"))
+            .and(path("/dns-query"))
+            .respond_with(TestDohResponder::with_host_addresses(addresses))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pc-config"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(CAPTURED_CONFIG, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let source = source_for(&server);
+        let capture = Arc::new(RecordingReporter::default());
+        let reporter: ProgressHandle = capture.clone();
+
+        let batch = source
+            .probe_configs(&route_hosts, ProbeAddressFamily::Ipv4, &reporter)
+            .await
+            .expect("over-budget plan returns DNS evidence");
+
+        assert!(
+            batch.dns_is_complete(),
+            "stop={:?}; failures={:?}; diagnostics={:?}; routes={}",
+            batch.stop_reason(),
+            batch.failures(),
+            batch.diagnostics(),
+            batch.routes().len()
+        );
+        assert!(!batch.is_complete());
+        assert_eq!(batch.stop_reason(), Some(ProbeStopReason::IpBudget));
+        let requests = server.received_requests().await.expect("request history");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path() != "/pc-config")
+        );
+        let events = capture.0.lock().expect("progress events lock");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != ProgressEventKind::MatrixStarted)
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_matrix_failure_lists_all_route_hosts_for_the_ip() {
+        let server = MockServer::start().await;
+        mount_local_doh(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/pc-config"))
+            .and(header("accept-encoding", "br"))
+            .and(header("cache-control", "no-cache"))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pc-config"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(CAPTURED_CONFIG, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let source = source_for(&server);
+
+        let batch = source
+            .probe_configs(
+                &["edge.test".to_owned()],
+                ProbeAddressFamily::Ipv4,
+                test_reporter(),
+            )
+            .await
+            .expect("partial probe batch");
+
+        assert!(!batch.is_complete());
+        assert_eq!(batch.failures().len(), 1);
+        assert_eq!(batch.failures()[0].matrix_sequence(), Some(6));
+        let mut expected_route_hosts = batch
+            .routes()
+            .iter()
+            .map(|route| route.route_host().to_owned())
+            .collect::<Vec<_>>();
+        expected_route_hosts.sort();
+        assert_eq!(batch.failures()[0].route_hosts(), expected_route_hosts);
     }
 
     #[tokio::test]

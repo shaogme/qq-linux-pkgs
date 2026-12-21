@@ -15,9 +15,16 @@ pub const SIGNING_HOST: &str = "im.qq.com";
 pub const PACKAGE_DOWNLOAD_HOST: &str = "qqdl.gtimg.cn";
 pub const PROBE_PROFILE_ID: &str = "qq-pcconfig-doh";
 pub const PROBE_PROFILE_VERSION: u32 = 1;
+pub const PROBE_BUDGET_VERSION: u32 = 2;
 pub const PROBE_PROFILE_ROUTE_HOST_SEEDS: [&str; 1] = ["qzonestyle.gtimg.cn"];
 pub const PROBE_PROFILE_MAX_CANDIDATE_HOSTS: usize = 17;
 pub const PROBE_PROFILE_MAX_ALTERNATE_HOSTS: usize = 16;
+pub const PROBE_MAX_IPS: usize = 16;
+pub const PROBE_MAX_ROUTE_ASSOCIATIONS: usize = PROBE_PROFILE_MAX_CANDIDATE_HOSTS * PROBE_MAX_IPS;
+pub const PROBE_SHARED_MATRIX_VARIANTS: usize = 8;
+pub const PROBE_NONCE_VARIANTS_PER_ASSOCIATION: usize = 1;
+pub const PROBE_MAX_LOGICAL_HTTP_REQUESTS: usize = PROBE_SHARED_MATRIX_VARIANTS * PROBE_MAX_IPS
+    + PROBE_MAX_ROUTE_ASSOCIATIONS * PROBE_NONCE_VARIANTS_PER_ASSOCIATION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

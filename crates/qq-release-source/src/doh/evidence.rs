@@ -90,7 +90,7 @@ impl DohEvidence {
 
     pub(super) fn dns_failure(route_host: &str, attempts: u8) -> ProbeFailure {
         ProbeFailure::new(ProbeFailureData {
-            route_host: route_host.to_owned(),
+            route_hosts: vec![route_host.to_owned()],
             connected_ip: None,
             matrix_sequence: None,
             stage: ProbeStage::Dns,

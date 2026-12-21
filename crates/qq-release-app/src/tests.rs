@@ -11,15 +11,16 @@ use std::{
 
 use qq_release_core::{
     Architecture, ArtifactKey, ArtifactManifest, ArtifactRecord, DiscoveredArtifact,
-    DownloadedArtifact, PACKAGE_DOWNLOAD_HOST, PC_CONFIG_URL, PROBE_PROFILE_ID,
-    PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_PROFILE_VERSION, PackageFormat, ProbeAddressFamily,
-    ProbeBatch, ProbeCacheMode, ProbeDnsAttempt, ProbeDnsQueryKey, ProbeDnsRecord, ProbeDnsResult,
-    ProbeDnsView, ProbeObservation, ProbeObservationData, ProbeProvider, ProbeProviderProfile,
-    ProbeRecordType, ProbeRoute, ProbeRouteInput, ProbeRouteSource, ProbeScope, ProgressAsset,
-    ProgressEvent, ProgressEventKind, ProgressFailureKind, ProgressHandle, ProgressOperation,
-    ProgressRemoteState, ProgressReporter, REQUIRED_ARTIFACTS, ReleaseManifest,
-    ReleaseManifestInput, ReleaseStore, ReleaseStoreError, ReleaseVersion, RemoteAsset,
-    RemoteRelease, RemoteReleaseState, SourceConfig, SourcePolicy, SourceSnapshot, UpstreamSource,
+    DownloadedArtifact, PACKAGE_DOWNLOAD_HOST, PC_CONFIG_URL, PROBE_BUDGET_VERSION,
+    PROBE_PROFILE_ID, PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_PROFILE_VERSION, PackageFormat,
+    ProbeAddressFamily, ProbeBatch, ProbeCacheMode, ProbeDnsAttempt, ProbeDnsQueryKey,
+    ProbeDnsRecord, ProbeDnsResult, ProbeDnsView, ProbeObservation, ProbeObservationData,
+    ProbeProvider, ProbeProviderProfile, ProbeRecordType, ProbeRoute, ProbeRouteInput,
+    ProbeRouteSource, ProbeScope, ProgressAsset, ProgressEvent, ProgressEventKind,
+    ProgressFailureKind, ProgressHandle, ProgressOperation, ProgressRemoteState, ProgressReporter,
+    REQUIRED_ARTIFACTS, ReleaseManifest, ReleaseManifestInput, ReleaseStore, ReleaseStoreError,
+    ReleaseVersion, RemoteAsset, RemoteRelease, RemoteReleaseState, SourceConfig, SourcePolicy,
+    SourceSnapshot, UpstreamSource,
 };
 use serde_json::{Value, to_value, to_vec};
 use sha2::{Digest, Sha256};
@@ -431,14 +432,15 @@ fn source_snapshot(version: &str) -> SourceSnapshot {
 fn complete_probe_batch(snapshots: &[SourceSnapshot]) -> ProbeBatch {
     assert!(!snapshots.is_empty());
     let address = "8.8.8.8".parse().expect("test address");
+    let route_hosts = vec!["probe.test".to_owned()];
     let observations = (1..=9)
         .map(|sequence| {
             let snapshot = snapshots[(usize::from(sequence) - 1) % snapshots.len()].clone();
             let raw_json: Value = to_value(&snapshot).expect("snapshot JSON");
             let raw_bytes = to_vec(&raw_json).expect("snapshot bytes");
             ProbeObservation::new(ProbeObservationData {
-                observation_id: ProbeObservation::stable_id("probe.test", address, sequence),
-                route_host: "probe.test".to_owned(),
+                observation_id: ProbeObservation::stable_id(&route_hosts, address, sequence),
+                route_hosts: route_hosts.clone(),
                 connected_ip: address,
                 matrix_sequence: sequence,
                 accept_encoding: match sequence {
@@ -599,7 +601,7 @@ fn with_dns_evidence(batch: ProbeBatch) -> ProbeBatch {
             version: PROBE_PROFILE_VERSION,
         },
         address_family: ProbeAddressFamily::Ipv4,
-        budget_version: 1,
+        budget_version: PROBE_BUDGET_VERSION,
         official_host: "probe.test".to_owned(),
         route_host_input_count: 0,
         candidate_hosts,

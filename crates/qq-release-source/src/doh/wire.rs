@@ -8,6 +8,9 @@ use hex::encode;
 use qq_release_core::ProbeRecordType;
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+use std::collections::BTreeMap;
+
 pub(super) const DNS_HEADER_BYTES: usize = 12;
 const MAX_DNS_RECORDS: usize = 1024;
 const MAX_NAME_BYTES: usize = 255;
@@ -143,8 +146,9 @@ impl DnsWire {
     }
 
     #[cfg(test)]
-    pub(super) fn test_reply(
+    pub(super) fn test_reply_for_hosts(
         query: &[u8],
+        ipv4_by_host: &BTreeMap<String, Ipv4Addr>,
         ipv4: Option<Ipv4Addr>,
         ipv6: Option<Ipv6Addr>,
         empty_answer_names: &[&str],
@@ -155,6 +159,7 @@ impl DnsWire {
         let mut cursor = DNS_HEADER_BYTES;
         let query_name = Self::decode_name(query, &mut cursor).ok()?;
         let omit_address = empty_answer_names.contains(&query_name.as_str());
+        let ipv4 = ipv4_by_host.get(&query_name).copied().or(ipv4);
         let record_type = Self::read_u16(query, cursor).ok()?;
         cursor += 4;
         if cursor != query.len() {

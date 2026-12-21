@@ -26,7 +26,7 @@ use crate::support::{
     CheckStateFactory, CliFailure, CliFailureEvent, JsonFile, RunMetadata, TracingProgressReporter,
 };
 
-const PROBE_REPORT_SCHEMA_VERSION: u32 = 1;
+const PROBE_REPORT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum AddressFamilyArg {
@@ -793,12 +793,13 @@ mod tests {
     use qq_release_app::PublicationOutcome;
     use qq_release_core::{
         ArtifactManifest, CheckState, CheckStatus, DiscoveredArtifact, DownloadedArtifact,
-        PC_CONFIG_URL, PROBE_PROFILE_ID, PROBE_PROFILE_ROUTE_HOST_SEEDS, PROBE_PROFILE_VERSION,
-        ProbeAddressFamily, ProbeBatch, ProbeCacheMode, ProbeDnsAttempt, ProbeDnsQueryKey,
-        ProbeDnsRecord, ProbeDnsResult, ProbeDnsView, ProbeObservation, ProbeObservationData,
-        ProbeProvider, ProbeProviderProfile, ProbeRecordType, ProbeRoute, ProbeRouteInput,
-        ProbeRouteSource, ProbeScope, ProgressEvent, ProgressEventKind, ProgressHandle,
-        ProgressReporter, ReleaseVersion, SourceConfig, SourceSnapshot, UpstreamSource,
+        PC_CONFIG_URL, PROBE_BUDGET_VERSION, PROBE_PROFILE_ID, PROBE_PROFILE_ROUTE_HOST_SEEDS,
+        PROBE_PROFILE_VERSION, ProbeAddressFamily, ProbeBatch, ProbeCacheMode, ProbeDnsAttempt,
+        ProbeDnsQueryKey, ProbeDnsRecord, ProbeDnsResult, ProbeDnsView, ProbeObservation,
+        ProbeObservationData, ProbeProvider, ProbeProviderProfile, ProbeRecordType, ProbeRoute,
+        ProbeRouteInput, ProbeRouteSource, ProbeScope, ProgressEvent, ProgressEventKind,
+        ProgressHandle, ProgressReporter, ReleaseVersion, SourceConfig, SourceSnapshot,
+        UpstreamSource,
     };
     use serde_json::{Value, from_slice, json, to_vec};
     use sha2::{Digest, Sha256};
@@ -885,6 +886,7 @@ mod tests {
         let raw_json = json!({"Linux": {"version": "3.2.36"}});
         let raw_bytes = to_vec(&raw_json).expect("probe JSON bytes");
         let sha256 = format!("{:x}", Sha256::digest(&raw_bytes));
+        let route_hosts = vec!["probe.test".to_owned()];
         let observations = (1..=9)
             .map(|sequence| {
                 let accept_encoding = match sequence {
@@ -899,8 +901,8 @@ mod tests {
                     ProbeCacheMode::Default
                 };
                 ProbeObservation::new(ProbeObservationData {
-                    observation_id: ProbeObservation::stable_id("probe.test", address, sequence),
-                    route_host: "probe.test".to_owned(),
+                    observation_id: ProbeObservation::stable_id(&route_hosts, address, sequence),
+                    route_hosts: route_hosts.clone(),
                     connected_ip: address,
                     matrix_sequence: sequence,
                     accept_encoding: accept_encoding.to_owned(),
@@ -1051,7 +1053,7 @@ mod tests {
                 version: PROBE_PROFILE_VERSION,
             },
             address_family: ProbeAddressFamily::Ipv4,
-            budget_version: 1,
+            budget_version: PROBE_BUDGET_VERSION,
             official_host: "probe.test".to_owned(),
             route_host_input_count: 0,
             candidate_hosts,
@@ -1260,7 +1262,7 @@ mod tests {
                 .expect("report file"),
         )
         .expect("valid report JSON");
-        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["schema_version"], 2);
         assert_eq!(report["complete"], false);
         assert!(output.join("responses").is_dir());
     }
@@ -1285,9 +1287,13 @@ mod tests {
                 .expect("report file"),
         )
         .expect("valid report JSON");
-        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["schema_version"], 2);
         assert_eq!(report["complete"], true);
         assert_eq!(report["observations"].as_array().unwrap().len(), 9);
+        assert_eq!(
+            report["observations"][0]["route_hosts"],
+            json!(["probe.test"])
+        );
         for observation in batch.observations() {
             assert_eq!(
                 fs::read(
